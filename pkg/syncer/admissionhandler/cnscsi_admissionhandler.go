@@ -254,7 +254,9 @@ func (h *CSISupervisorWebhook) Handle(ctx context.Context, req admission.Request
 	defer log.Debugf("CNS-CSI validation webhook handler completed for the request: %s/%s",
 		req.Name, req.Namespace)
 
-	if req.Kind.Kind == "CnsVolumePolicySyncItem" {
+	if (req.Resource.Group == cnsoperatorapis.GroupName &&
+		req.Resource.Resource == cnsoperatorapis.CnsVolumePolicySyncItemPlural) ||
+		(req.Kind.Group == cnsoperatorapis.GroupName && req.Kind.Kind == policySyncItemKind) {
 		return h.validatePolicySyncItem(ctx, req)
 	}
 

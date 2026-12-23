@@ -17,17 +17,22 @@ limitations under the License.
 package admissionhandler
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 	admissionv1 "k8s.io/api/admission/v1"
 	authenticationv1 "k8s.io/api/authentication/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 
 	apis "sigs.k8s.io/vsphere-csi-driver/v3/pkg/apis/cnsoperator"
@@ -89,7 +94,10 @@ func policyGuest(phase policy.GuestSyncPhase) *policy.GuestSyncStatus {
 
 func policyRequest(t *testing.T, old, next *policy.CnsVolumePolicySyncItem, user string) admission.Request {
 	return admission.Request{AdmissionRequest: admissionv1.AdmissionRequest{
-		Kind:      metav1.GroupVersionKind{Group: apis.GroupName, Version: apis.Version, Kind: "CnsVolumePolicySyncItem"},
+		Kind: metav1.GroupVersionKind{Group: apis.GroupName, Version: apis.Version, Kind: policySyncItemKind},
+		Resource: metav1.GroupVersionResource{
+			Group: apis.GroupName, Version: apis.Version, Resource: apis.CnsVolumePolicySyncItemPlural,
+		},
 		Operation: admissionv1.Update, Name: old.Name, Namespace: old.Namespace,
 		UserInfo:  authenticationv1.UserInfo{Username: user},
 		OldObject: runtime.RawExtension{Raw: jsonOf(t, old)}, Object: runtime.RawExtension{Raw: jsonOf(t, next)},
@@ -134,8 +142,11 @@ func TestPolicySyncGuestTransitions(t *testing.T) {
 					old.Status.State, old.Status.Guest = state, policyGuest(from)
 					next := old.DeepCopy()
 					next.Status.Guest = policyGuest(to)
-					want := (from == "" && state == policy.VolumeSyncStateAwaitingGuest && (to == prepared || to == failed)) ||
-						(from == prepared && (to == applied || to == failed)) || (from == applied && to == failed)
+					want := from == applied && to == failed
+					if state == policy.VolumeSyncStateAwaitingGuest {
+						want = want || (from == "" && (to == prepared || to == failed)) ||
+							(from == prepared && (to == applied || to == failed))
+					}
 					for user, allowed := range map[string]bool{
 						policyOwner: want, policyController: true,
 						"system:serviceaccount:team-a:other-pvcsi": false,
@@ -178,18 +189,33 @@ func TestPolicySyncGuestPreconditions(t *testing.T) {
 		require.False(t, h.Handle(t.Context(), policyRequest(t, old, next, policyOwner)).Allowed, name)
 	}
 
-	for _, phase := range []policy.GuestSyncPhase{policy.GuestSyncPhasePrepared, policy.GuestSyncPhaseApplied} {
-		old.Status.Guest = policyGuest(phase)
-		for name, change := range map[string]func(*policy.GuestSyncStatus){
-			"PV UID":      func(g *policy.GuestSyncStatus) { g.PVUID = "other" },
-			"PVC version": func(g *policy.GuestSyncStatus) { g.PVCResourceVersion = "new" },
-			"previous":    func(g *policy.GuestSyncStatus) { g.PreviousVAC = "silver" },
-			"target":      func(g *policy.GuestSyncStatus) { g.TargetVAC = "other" },
-			"target UID":  func(g *policy.GuestSyncStatus) { g.TargetVACUID = "other" },
-		} {
-			next.Status.Guest = policyGuest(policy.GuestSyncPhaseFailed)
-			change(next.Status.Guest)
-			require.False(t, h.Handle(t.Context(), policyRequest(t, old, next, policyOwner)).Allowed, name)
+	for _, transition := range [][2]policy.GuestSyncPhase{
+		{policy.GuestSyncPhasePrepared, policy.GuestSyncPhaseApplied},
+		{policy.GuestSyncPhasePrepared, policy.GuestSyncPhaseFailed},
+		{policy.GuestSyncPhaseApplied, policy.GuestSyncPhaseFailed},
+	} {
+		for _, previousVAC := range []string{"", "silver"} {
+			old.Status.Guest = policyGuest(transition[0])
+			old.Status.Guest.PreviousVAC = previousVAC
+			next.Status.Guest = policyGuest(transition[1])
+			next.Status.Guest.PreviousVAC = previousVAC
+			require.True(t, h.Handle(t.Context(), policyRequest(t, old, next, policyOwner)).Allowed)
+			for name, change := range map[string]func(*policy.GuestSyncStatus){
+				"PV UID":         func(g *policy.GuestSyncStatus) { g.PVUID = "other" },
+				"PVC version":    func(g *policy.GuestSyncStatus) { g.PVCResourceVersion = "new" },
+				"previous":       func(g *policy.GuestSyncStatus) { g.PreviousVAC = "bronze" },
+				"clear previous": func(g *policy.GuestSyncStatus) { g.PreviousVAC = "" },
+				"target":         func(g *policy.GuestSyncStatus) { g.TargetVAC = "other" },
+				"target UID":     func(g *policy.GuestSyncStatus) { g.TargetVACUID = "other" },
+			} {
+				changed := next.DeepCopy()
+				change(changed.Status.Guest)
+				if name == "clear previous" && previousVAC == "" {
+					continue
+				}
+				require.False(t, h.Handle(t.Context(), policyRequest(t, old, changed, policyOwner)).Allowed,
+					"%s -> %s, previous VAC %q, %s", transition[0], transition[1], previousVAC, name)
+			}
 		}
 	}
 }
@@ -220,10 +246,22 @@ func TestPolicySyncRejectsMixedUpdates(t *testing.T) {
 	next := old.DeepCopy()
 	next.Status.Guest = policyGuest(policy.GuestSyncPhasePrepared)
 	req := policyRequest(t, old, next, policyOwner)
-	var raw map[string]any
-	require.NoError(t, json.Unmarshal(req.Object.Raw, &raw))
-	raw["status"].(map[string]any)["futureField"] = "guest edit"
-	req.Object.Raw = jsonOf(t, raw)
+	var before, after map[string]any
+	require.NoError(t, json.Unmarshal(req.OldObject.Raw, &before))
+	require.NoError(t, json.Unmarshal(req.Object.Raw, &after))
+	beforeStatus, afterStatus := before["status"].(map[string]any), after["status"].(map[string]any)
+	afterStatus["futureField"] = "guest edit"
+	req.Object.Raw = jsonOf(t, after)
+	require.False(t, h.Handle(t.Context(), req).Allowed)
+	beforeStatus["futureField"] = "supervisor value"
+	afterStatus["futureField"] = "supervisor value"
+	req.OldObject.Raw, req.Object.Raw = jsonOf(t, before), jsonOf(t, after)
+	require.True(t, h.Handle(t.Context(), req).Allowed)
+	afterStatus["futureField"] = "guest edit"
+	req.Object.Raw = jsonOf(t, after)
+	require.False(t, h.Handle(t.Context(), req).Allowed)
+	delete(afterStatus, "futureField")
+	req.Object.Raw = jsonOf(t, after)
 	require.False(t, h.Handle(t.Context(), req).Allowed)
 }
 
@@ -240,13 +278,20 @@ func TestPolicySyncRejectsInvalidAuthority(t *testing.T) {
 		"native":          func(i *policy.CnsVolumePolicySyncItem) { i.Spec.GuestCluster = "" },
 		"cluster ID":      func(i *policy.CnsVolumePolicySyncItem) { i.Spec.GuestClusterID = "" },
 		"claim UID":       func(i *policy.CnsVolumePolicySyncItem) { i.Spec.GuestPVCUID = "" },
+		"PVC name":        func(i *policy.CnsVolumePolicySyncItem) { i.Spec.PVCName = "" },
+		"PVC UID":         func(i *policy.CnsVolumePolicySyncItem) { i.Spec.PVCUID = "" },
+		"sync name":       func(i *policy.CnsVolumePolicySyncItem) { i.Spec.SyncName = "" },
+		"sync UID":        func(i *policy.CnsVolumePolicySyncItem) { i.Spec.SyncUID = "" },
 		"target":          func(i *policy.CnsVolumePolicySyncItem) { i.Spec.TargetVAC = "" },
+		"policy ID":       func(i *policy.CnsVolumePolicySyncItem) { i.Spec.ToStoragePolicyID = "" },
 		"native intent":   func(i *policy.CnsVolumePolicySyncItem) { i.Status.NativePatch = &policy.NativePatchStatus{} },
 		"item name":       func(i *policy.CnsVolumePolicySyncItem) { i.Name = "other" },
 		"deleting":        func(i *policy.CnsVolumePolicySyncItem) { i.DeletionTimestamp = &now },
 		"missing owner":   func(i *policy.CnsVolumePolicySyncItem) { i.OwnerReferences = nil },
 		"owner UID":       func(i *policy.CnsVolumePolicySyncItem) { i.OwnerReferences[0].UID = "other" },
 		"owner kind":      func(i *policy.CnsVolumePolicySyncItem) { i.OwnerReferences[0].Kind = "Other" },
+		"owner version":   func(i *policy.CnsVolumePolicySyncItem) { i.OwnerReferences[0].APIVersion = "v1" },
+		"owner name":      func(i *policy.CnsVolumePolicySyncItem) { i.OwnerReferences[0].Name = "other" },
 		"planned":         func(i *policy.CnsVolumePolicySyncItem) { i.Status.State = policy.VolumeSyncStatePlanned },
 		"terminal":        func(i *policy.CnsVolumePolicySyncItem) { i.Status.State = policy.VolumeSyncStateSucceeded },
 		"missing request": func(i *policy.CnsVolumePolicySyncItem) { i.Status.GuestRequestedTime = nil },
@@ -271,6 +316,7 @@ func TestPolicySyncRejectsInvalidAuthority(t *testing.T) {
 	for name, change := range map[string]func(*admission.Request){
 		"missing user":      func(r *admission.Request) { r.UserInfo.Username = "" },
 		"missing namespace": func(r *admission.Request) { r.Namespace = "" },
+		"request name":      func(r *admission.Request) { r.Name = "other" },
 		"missing old":       func(r *admission.Request) { r.OldObject.Raw = nil },
 		"malformed new":     func(r *admission.Request) { r.Object.Raw = []byte("{") },
 		"malformed account": func(r *admission.Request) { r.UserInfo.Username = "system:serviceaccount:prod-pvcsi" },
@@ -278,5 +324,95 @@ func TestPolicySyncRejectsInvalidAuthority(t *testing.T) {
 		bad := req
 		change(&bad)
 		require.False(t, h.Handle(t.Context(), bad).Allowed, name)
+	}
+}
+
+func TestPolicySyncRequestEnvelope(t *testing.T) {
+	sweep := policySweep()
+	h := policyWebhook(t, sweep)
+	old := policyItem(sweep)
+	next := old.DeepCopy()
+	next.Status.Guest = policyGuest(policy.GuestSyncPhasePrepared)
+	req := policyRequest(t, old, next, policyOwner)
+	for name, change := range map[string]func(*admission.Request){
+		"group":            func(r *admission.Request) { r.Kind.Group = "other.example.com" },
+		"version":          func(r *admission.Request) { r.Kind.Version = "v1beta1" },
+		"kind":             func(r *admission.Request) { r.Kind.Kind = "Other" },
+		"resource group":   func(r *admission.Request) { r.Resource.Group = "other.example.com" },
+		"resource version": func(r *admission.Request) { r.Resource.Version = "v1beta1" },
+		"resource name":    func(r *admission.Request) { r.Resource.Resource = "other" },
+		"create":           func(r *admission.Request) { r.Operation = admissionv1.Create },
+		"delete":           func(r *admission.Request) { r.Operation = admissionv1.Delete },
+		"subresource":      func(r *admission.Request) { r.SubResource = "status" },
+	} {
+		t.Run(name, func(t *testing.T) {
+			bad := req
+			change(&bad)
+			require.False(t, h.Handle(t.Context(), bad).Allowed)
+		})
+	}
+	// Equivalent matching can deliver v1alpha1 even when the original request
+	// used a different served version. Validate the converted object.
+	originalKind, originalResource := req.Kind, req.Resource
+	originalKind.Version, originalResource.Version = "v1beta1", "v1beta1"
+	req.RequestKind, req.RequestResource = &originalKind, &originalResource
+	require.True(t, h.Handle(t.Context(), req).Allowed)
+
+	// An unrelated API group using the same kind is outside this rule.
+	req.Kind.Group, req.Resource.Group = "other.example.com", "other.example.com"
+	req.OldObject.Raw = nil
+	require.True(t, h.Handle(t.Context(), req).Allowed)
+}
+
+func TestPolicySyncDecodeError(t *testing.T) {
+	sweep := policySweep()
+	h := policyWebhook(t, sweep)
+	old := policyItem(sweep)
+	next := old.DeepCopy()
+	next.Status.Guest = policyGuest(policy.GuestSyncPhasePrepared)
+	for _, oldObject := range []bool{true, false} {
+		req := policyRequest(t, old, next, policyOwner)
+		target := &req.Object
+		if oldObject {
+			target = &req.OldObject
+		}
+		var raw map[string]any
+		require.NoError(t, json.Unmarshal(target.Raw, &raw))
+		raw["spec"].(map[string]any)["pvcName"] = 123
+		target.Raw = jsonOf(t, raw)
+		resp := h.Handle(t.Context(), req)
+		require.False(t, resp.Allowed)
+		require.EqualValues(t, http.StatusBadRequest, resp.Result.Code)
+	}
+}
+
+func TestPolicySyncParentReadFailures(t *testing.T) {
+	sweep := policySweep()
+	h := policyWebhook(t, sweep)
+	old := policyItem(sweep)
+	next := old.DeepCopy()
+	next.Status.Guest = policyGuest(policy.GuestSyncPhasePrepared)
+	req := policyRequest(t, old, next, policyOwner)
+	// Even if a cached client can authorize the request, an unavailable live
+	// reader must deny it.
+	h.Client = h.apiReader.(client.Client)
+	for name, readErr := range map[string]error{
+		"forbidden":  apierrors.NewForbidden(apis.Resource(apis.CnsVolumePolicySyncPlural), sweep.Name, fmt.Errorf("denied")),
+		"timeout":    apierrors.NewTimeoutError("parent read timed out", 0),
+		"nil reader": nil,
+	} {
+		t.Run(name, func(t *testing.T) {
+			h.apiReader = nil
+			if readErr != nil {
+				h.apiReader = fake.NewClientBuilder().WithInterceptorFuncs(interceptor.Funcs{
+					Get: func(context.Context, client.WithWatch, client.ObjectKey, client.Object, ...client.GetOption) error {
+						return readErr
+					},
+				}).Build()
+			}
+			resp := h.Handle(t.Context(), req)
+			require.False(t, resp.Allowed)
+			require.EqualValues(t, http.StatusInternalServerError, resp.Result.Code)
+		})
 	}
 }

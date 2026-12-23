@@ -32,6 +32,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/rest"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
@@ -47,6 +48,15 @@ func TestPolicySyncAPIServer(t *testing.T) {
 	if bin == "" {
 		t.Skip("set KUBEBUILDER_ASSETS to run with a local kube-apiserver and etcd")
 	}
+	// Isolate this test from feature-gate changes in other admission tests.
+	origByok, origTKGSHa := featureGateByokEnabled, featureGateTKGSHaEnabled
+	origVsanFileService, origSnapshot := featureIsVsanFileVolumeServiceEnabled, featureGateBlockVolumeSnapshotEnabled
+	t.Cleanup(func() {
+		featureGateByokEnabled, featureGateTKGSHaEnabled = origByok, origTKGSHa
+		featureIsVsanFileVolumeServiceEnabled, featureGateBlockVolumeSnapshotEnabled = origVsanFileService, origSnapshot
+	})
+	featureGateByokEnabled, featureGateTKGSHaEnabled = false, false
+	featureIsVsanFileVolumeServiceEnabled, featureGateBlockVolumeSnapshotEnabled = false, false
 	const crdDir = "../../apis/cnsoperator/config/"
 	env := &envtest.Environment{
 		BinaryAssetsDirectory: bin, UseExistingCluster: new(bool), ErrorIfCRDPathMissing: true,
@@ -132,6 +142,27 @@ func TestPolicySyncAPIServer(t *testing.T) {
 	require.ErrorContains(t, patch(owner, item, mixed), "only change status.guest")
 	// Without the webhook's own cluster role binding, even the owner must fail closed.
 	require.ErrorContains(t, patch(owner, item, prepared.DeepCopy()), "cannot get resource")
+
+	// Item-specific authorization failures must not block ordinary PVC traffic.
+	// Historical sweep annotations also must not interfere with a restored PVC.
+	claim := &corev1.PersistentVolumeClaim{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "restored", Namespace: item.Namespace,
+			Annotations: map[string]string{"cns.vmware.com/policy-sync-target": "historical"},
+		},
+		Spec: corev1.PersistentVolumeClaimSpec{
+			AccessModes: []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce},
+			Resources: corev1.VolumeResourceRequirements{
+				Requests: corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("1Gi")},
+			},
+		},
+	}
+	require.NoError(t, admin.Create(ctx, claim))
+	require.Equal(t, "historical", claim.Annotations["cns.vmware.com/policy-sync-target"])
+	claim.Labels = map[string]string{"restored": "true"}
+	require.NoError(t, admin.Update(ctx, claim))
+	require.NoError(t, admin.Delete(ctx, claim, client.DryRunAll))
+
 	require.NoError(t, admin.Create(ctx, &m.binding))
 	require.Eventually(t, func() bool {
 		return h.apiReader.Get(ctx, client.ObjectKeyFromObject(sweep), &policy.CnsVolumePolicySync{}) == nil
@@ -139,6 +170,35 @@ func TestPolicySyncAPIServer(t *testing.T) {
 	require.NoError(t, patch(owner, item, prepared, client.FieldOwner("prod-pvcsi")))
 	require.Equal(t, item.Generation+1, prepared.Generation)
 	require.NotEqual(t, item.ManagedFields, prepared.ManagedFields)
+
+	// The API server permits explicit managedFields resets. A reset must never
+	// let a guest change a protected field value along with a valid response.
+	resetAndEdit := jsonOf(t, map[string]any{
+		"metadata": map[string]any{
+			"resourceVersion": prepared.ResourceVersion,
+			"managedFields":   []any{map[string]any{}},
+			"labels":          map[string]string{"extra": "forbidden"},
+		},
+		"status": map[string]any{"guest": map[string]any{"phase": "Applied"}},
+	})
+	require.ErrorContains(t, owner.Patch(ctx, prepared.DeepCopy(),
+		client.RawPatch(types.MergePatchType, resetAndEdit)), "only change status.guest")
+
+	// InProgress is observation only, even if a malformed controller update
+	// put the item in this state before Applied.
+	inProgress := prepared.DeepCopy()
+	inProgress.Status.State = policy.VolumeSyncStateInProgress
+	inProgress.Labels[policy.LabelState] = string(policy.VolumeSyncStateInProgress)
+	require.NoError(t, patch(controller, prepared, inProgress))
+	earlyApplied := inProgress.DeepCopy()
+	earlyApplied.Status.Guest.Phase = policy.GuestSyncPhaseApplied
+	require.ErrorContains(t, patch(owner, inProgress, earlyApplied), "invalid status.guest transition")
+	// Restore the fixture to the valid state for the remaining lifecycle.
+	awaiting := inProgress.DeepCopy()
+	awaiting.Status.State = policy.VolumeSyncStateAwaitingGuest
+	awaiting.Labels[policy.LabelState] = string(policy.VolumeSyncStateAwaitingGuest)
+	require.NoError(t, patch(controller, inProgress, awaiting))
+	prepared = awaiting
 
 	// A competing controller update must force a fresh read before Applied.
 	updated := prepared.DeepCopy()
@@ -157,23 +217,13 @@ func TestPolicySyncAPIServer(t *testing.T) {
 	failed.Status.Guest = policyGuest(policy.GuestSyncPhaseFailed)
 	require.ErrorContains(t, patch(owner, applied, failed), "no longer authorizing")
 
-	// Historical sweep annotations must not interfere with a restored PVC.
-	claim := &corev1.PersistentVolumeClaim{
-		ObjectMeta: metav1.ObjectMeta{
-			Name: "restored", Namespace: item.Namespace,
-			Annotations: map[string]string{"cns.vmware.com/policy-sync-target": "historical"},
-		},
-		Spec: corev1.PersistentVolumeClaimSpec{
-			AccessModes: []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce},
-			Resources: corev1.VolumeResourceRequirements{
-				Requests: corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("1Gi")},
-			},
-		},
-	}
-	require.NoError(t, admin.Create(ctx, claim))
-	require.Equal(t, "historical", claim.Annotations["cns.vmware.com/policy-sync-target"])
+	// The existing shared endpoint fails closed for ordinary PVC writes too.
+	// The policy sync rule introduces no dependency for PVC status updates.
 	server.Close()
 	require.ErrorContains(t, patch(owner, applied, failed), "failed calling webhook")
+	pvcUpdate := claim.DeepCopy()
+	pvcUpdate.Labels["outage"] = "true"
+	require.ErrorContains(t, admin.Update(ctx, pvcUpdate), "failed calling webhook")
 	claim.Status.Phase = corev1.ClaimPending
 	require.NoError(t, admin.Status().Update(ctx, claim))
 }

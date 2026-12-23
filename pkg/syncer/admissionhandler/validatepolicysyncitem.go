@@ -18,6 +18,7 @@ package admissionhandler
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"reflect"
 	"slices"
@@ -35,14 +36,24 @@ import (
 
 	cnsoperatorapis "sigs.k8s.io/vsphere-csi-driver/v3/pkg/apis/cnsoperator"
 	policy "sigs.k8s.io/vsphere-csi-driver/v3/pkg/apis/cnsoperator/cnsvolumepolicysync/v1alpha1"
+	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/csi/service/logger"
 )
+
+const policySyncItemKind = "CnsVolumePolicySyncItem"
 
 // A namespace can contain multiple VKS clusters. RBAC grants pvCSI patch on the
 // whole item, so enforce ownership even when policy sync is disabled.
-func (h *CSISupervisorWebhook) validatePolicySyncItem(ctx context.Context, req admission.Request) admission.Response {
+func (h *CSISupervisorWebhook) validatePolicySyncItem(
+	ctx context.Context, req admission.Request) (resp admission.Response) {
 	const serviceAccountPrefix = "system:serviceaccount:"
 	const suffix = "-pvcsi"
 	user := req.UserInfo.Username
+	log := logger.GetLogger(ctx).With("item", req.Namespace+"/"+req.Name, "requester", user)
+	defer func() {
+		if !resp.Allowed && resp.Result != nil {
+			log.Debugf("Policy sync item update rejected: %s", resp.Result.Message)
+		}
+	}()
 	if user == "" {
 		return admission.Denied("missing requester identity")
 	}
@@ -51,6 +62,14 @@ func (h *CSISupervisorWebhook) validatePolicySyncItem(ctx context.Context, req a
 	}
 	if req.Operation != admissionv1.Update || req.SubResource != "" {
 		return admission.Denied("pvCSI may only update policy sync items")
+	}
+	// Kind and Resource describe the converted admission object, which can
+	// differ from RequestKind and RequestResource for equivalent versions.
+	if req.Kind.Group != cnsoperatorapis.GroupName || req.Kind.Version != cnsoperatorapis.Version ||
+		req.Kind.Kind != policySyncItemKind || req.Resource.Group != cnsoperatorapis.GroupName ||
+		req.Resource.Version != cnsoperatorapis.Version ||
+		req.Resource.Resource != cnsoperatorapis.CnsVolumePolicySyncItemPlural {
+		return admission.Denied("unsupported policy sync item group, version or resource")
 	}
 
 	var old, next policy.CnsVolumePolicySyncItem
@@ -66,13 +85,15 @@ func (h *CSISupervisorWebhook) validatePolicySyncItem(ctx context.Context, req a
 	if old.Namespace == "" || req.Namespace != old.Namespace || spec.GuestCluster == "" ||
 		spec.GuestClusterID == "" || spec.GuestPVCUID == "" ||
 		user != serviceAccountPrefix+old.Namespace+":"+spec.GuestCluster+suffix {
+		log.Warn("pvCSI does not own this policy sync item")
 		return admission.Denied("pvCSI does not own this policy sync item")
 	}
 	if !reflect.DeepEqual(before, after) {
+		log.Warn("pvCSI attempted to change fields outside status.guest")
 		return admission.Denied("pvCSI may only change status.guest")
 	}
 	if old.DeletionTimestamp != nil || !old.Status.State.HoldsSlot() || old.Status.GuestRequestedTime.IsZero() ||
-		old.Status.NativePatch != nil || spec.TargetVAC == "" || spec.ToStoragePolicyID == "" {
+		old.Status.NativePatch != nil || spec.PVCName == "" || spec.TargetVAC == "" || spec.ToStoragePolicyID == "" {
 		return admission.Denied("item is not an active guest request")
 	}
 	owner := metav1.GetControllerOf(&old)
@@ -87,11 +108,17 @@ func (h *CSISupervisorWebhook) validatePolicySyncItem(ctx context.Context, req a
 	}
 
 	// A cached parent could still authorize a response after deletion or recreation.
+	if h.apiReader == nil {
+		err := errors.New("policy sync webhook API reader is not configured")
+		log.Error(err)
+		return admission.Errored(http.StatusInternalServerError, err)
+	}
 	var sweep policy.CnsVolumePolicySync
 	if err := h.apiReader.Get(ctx, client.ObjectKey{Name: spec.SyncName}, &sweep); err != nil {
 		if apierrors.IsNotFound(err) {
 			return admission.Denied("policy sync no longer exists")
 		}
+		log.Errorf("Failed to read parent policy sync %q: %v", spec.SyncName, err)
 		return admission.Errored(http.StatusInternalServerError, err)
 	}
 	if sweep.UID != owner.UID || sweep.DeletionTimestamp != nil || sweep.Spec.DryRun ||
@@ -103,8 +130,11 @@ func (h *CSISupervisorWebhook) validatePolicySyncItem(ctx context.Context, req a
 }
 
 // Compare the original JSON fields so that even fields unknown to this webhook
-// during an upgrade stay protected. The API server updates managedFields and
-// increments generation for a guest write because the item has no /status.
+// during an upgrade stay protected. The API server updates or compacts
+// managedFields and increments generation because the item has no /status.
+// Clients can also reset managedFields. Exclude this bookkeeping from the
+// comparison. Authorization uses field values and the authenticated identity,
+// while the two writers use resource-version protection for concurrency.
 func decodePolicySyncItem(raw []byte, item *policy.CnsVolumePolicySyncItem) (map[string]any, error) {
 	var obj map[string]any
 	if err := json.Unmarshal(raw, &obj); err != nil {
@@ -147,7 +177,9 @@ func validGuestTransition(status policy.CnsVolumePolicySyncItemStatus, next *pol
 	}
 	switch old.Phase {
 	case policy.GuestSyncPhasePrepared:
-		return next.Phase == policy.GuestSyncPhaseApplied || next.Phase == policy.GuestSyncPhaseFailed
+		// The Supervisor enters InProgress only after observing Applied.
+		return status.State == policy.VolumeSyncStateAwaitingGuest &&
+			(next.Phase == policy.GuestSyncPhaseApplied || next.Phase == policy.GuestSyncPhaseFailed)
 	case policy.GuestSyncPhaseApplied:
 		return next.Phase == policy.GuestSyncPhaseFailed
 	default:

@@ -18,7 +18,10 @@ package admissionhandler
 
 import (
 	"os"
+	"path/filepath"
 	"slices"
+	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -62,7 +65,15 @@ func readPolicyManifest(t *testing.T, version string) policyManifest {
 }
 
 func TestPolicySyncAdmissionManifests(t *testing.T) {
-	for _, version := range []string{"1.34", "1.35", "1.36"} {
+	checked := 0
+	for _, manifest := range supervisorManifests(t) {
+		version := filepath.Base(filepath.Dir(manifest))
+		minor, err := strconv.Atoi(strings.TrimPrefix(version, "1."))
+		require.NoError(t, err, version)
+		if minor < 34 {
+			continue
+		}
+		checked++
 		t.Run(version, func(t *testing.T) {
 			m := readPolicyManifest(t, version)
 			require.Len(t, m.config.Webhooks, 1)
@@ -70,6 +81,7 @@ func TestPolicySyncAdmissionManifests(t *testing.T) {
 			require.Equal(t, "validation.csi.vsphere.vmware.com", hook.Name)
 			require.Equal(t, ValidationWebhookPath, *hook.ClientConfig.Service.Path)
 			require.Equal(t, admissionregistrationv1.Fail, *hook.FailurePolicy)
+			require.True(t, hook.MatchPolicy == nil || *hook.MatchPolicy == admissionregistrationv1.Equivalent)
 			require.Empty(t, hook.MatchConditions)
 			require.Nil(t, hook.NamespaceSelector)
 			require.Nil(t, hook.ObjectSelector)
@@ -100,4 +112,5 @@ func TestPolicySyncAdmissionManifests(t *testing.T) {
 			})
 		})
 	}
+	require.Positive(t, checked, "no Supervisor manifests support policy sync")
 }
