@@ -23,6 +23,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"time"
 
 	admissionv1 "k8s.io/api/admission/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -39,7 +40,13 @@ import (
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/csi/service/logger"
 )
 
-const policySyncItemKind = "CnsVolumePolicySyncItem"
+const (
+	policySyncItemKind = "CnsVolumePolicySyncItem"
+	// Leave room for the admission response within the shared webhook's 10s timeout.
+	policySyncParentReadTimeout = 3 * time.Second
+)
+
+var errPolicySyncAuthorization = errors.New("unable to verify policy sync authorization")
 
 // A namespace can contain multiple VKS clusters. RBAC grants pvCSI patch on the
 // whole item, so enforce ownership even when policy sync is disabled.
@@ -109,17 +116,18 @@ func (h *CSISupervisorWebhook) validatePolicySyncItem(
 
 	// A cached parent could still authorize a response after deletion or recreation.
 	if h.apiReader == nil {
-		err := errors.New("policy sync webhook API reader is not configured")
-		log.Error(err)
-		return admission.Errored(http.StatusInternalServerError, err)
+		log.Error("policy sync webhook API reader is not configured")
+		return admission.Errored(http.StatusInternalServerError, errPolicySyncAuthorization)
 	}
+	readCtx, cancel := context.WithTimeout(ctx, policySyncParentReadTimeout)
+	defer cancel()
 	var sweep policy.CnsVolumePolicySync
-	if err := h.apiReader.Get(ctx, client.ObjectKey{Name: spec.SyncName}, &sweep); err != nil {
+	if err := h.apiReader.Get(readCtx, client.ObjectKey{Name: spec.SyncName}, &sweep); err != nil {
 		if apierrors.IsNotFound(err) {
 			return admission.Denied("policy sync no longer exists")
 		}
 		log.Errorf("Failed to read parent policy sync %q: %v", spec.SyncName, err)
-		return admission.Errored(http.StatusInternalServerError, err)
+		return admission.Errored(http.StatusInternalServerError, errPolicySyncAuthorization)
 	}
 	if sweep.UID != owner.UID || sweep.DeletionTimestamp != nil || sweep.Spec.DryRun ||
 		sweep.Status.Phase != policy.SyncPhaseModifying ||
@@ -139,6 +147,9 @@ func decodePolicySyncItem(raw []byte, item *policy.CnsVolumePolicySyncItem) (map
 	var obj map[string]any
 	if err := json.Unmarshal(raw, &obj); err != nil {
 		return nil, err
+	}
+	if obj == nil {
+		return nil, errors.New("expected a policy sync item, got null")
 	}
 	if err := runtime.DefaultUnstructuredConverter.FromUnstructured(obj, item); err != nil {
 		return nil, err

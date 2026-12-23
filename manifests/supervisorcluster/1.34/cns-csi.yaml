@@ -875,6 +875,13 @@ webhooks:
         operations:  ["UPDATE"]
         resources:   ["cnsvolumepolicysyncitems"]
         scope:       "Namespaced"
+    # Let the Supervisor retire items during an outage. Keep all other resources and callers covered.
+    matchConditions:
+      - name: controller-item-updates
+        expression: >-
+          !(request.resource.group == 'cns.vmware.com' &&
+            request.resource.resource == 'cnsvolumepolicysyncitems' &&
+            request.userInfo.username == 'system:serviceaccount:vmware-system-csi:vsphere-csi-controller')
     sideEffects: None
     admissionReviewVersions: ["v1"]
     failurePolicy: Fail

@@ -21,9 +21,13 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
+	vmoperator "github.com/vmware-tanzu/vm-operator/api/v1alpha2"
+	byokv1 "github.com/vmware-tanzu/vm-operator/external/byok/api/v1alpha1"
 	admissionv1 "k8s.io/api/admission/v1"
 	authenticationv1 "k8s.io/api/authentication/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -118,6 +122,8 @@ func TestPolicySyncWebhookScheme(t *testing.T) {
 	for _, byok := range []bool{false, true} {
 		scheme, err := supervisorWebhookScheme(byok)
 		require.NoError(t, err)
+		require.Equal(t, byok, scheme.Recognizes(byokv1.GroupVersion.WithKind("EncryptionClass")))
+		require.Equal(t, byok, scheme.Recognizes(vmoperator.GroupVersion.WithKind("VirtualMachine")))
 		for _, obj := range []runtime.Object{&corev1.PersistentVolumeClaim{}, policySweep(), policyItem(policySweep())} {
 			_, _, err = scheme.ObjectKinds(obj)
 			require.NoError(t, err)
@@ -288,6 +294,7 @@ func TestPolicySyncRejectsInvalidAuthority(t *testing.T) {
 		"item name":       func(i *policy.CnsVolumePolicySyncItem) { i.Name = "other" },
 		"deleting":        func(i *policy.CnsVolumePolicySyncItem) { i.DeletionTimestamp = &now },
 		"missing owner":   func(i *policy.CnsVolumePolicySyncItem) { i.OwnerReferences = nil },
+		"not controller":  func(i *policy.CnsVolumePolicySyncItem) { i.OwnerReferences[0].Controller = new(false) },
 		"owner UID":       func(i *policy.CnsVolumePolicySyncItem) { i.OwnerReferences[0].UID = "other" },
 		"owner kind":      func(i *policy.CnsVolumePolicySyncItem) { i.OwnerReferences[0].Kind = "Other" },
 		"owner version":   func(i *policy.CnsVolumePolicySyncItem) { i.OwnerReferences[0].APIVersion = "v1" },
@@ -307,6 +314,13 @@ func TestPolicySyncRejectsInvalidAuthority(t *testing.T) {
 		"dry run":    func(s *policy.CnsVolumePolicySync) { s.Spec.DryRun = true },
 		"terminal":   func(s *policy.CnsVolumePolicySync) { s.Status.Phase = policy.SyncPhaseCompleted },
 		"incomplete": func(s *policy.CnsVolumePolicySync) { s.Status.Conditions = nil },
+		"scanning":   func(s *policy.CnsVolumePolicySync) { s.Status.Phase = policy.SyncPhaseScanning },
+		"scan false": func(s *policy.CnsVolumePolicySync) {
+			s.Status.Conditions[0].Status = metav1.ConditionFalse
+		},
+		"scan unknown": func(s *policy.CnsVolumePolicySync) {
+			s.Status.Conditions[0].Status = metav1.ConditionUnknown
+		},
 	} {
 		parent := sweep.DeepCopy()
 		change(parent)
@@ -383,6 +397,10 @@ func TestPolicySyncDecodeError(t *testing.T) {
 		resp := h.Handle(t.Context(), req)
 		require.False(t, resp.Allowed)
 		require.EqualValues(t, http.StatusBadRequest, resp.Result.Code)
+		target.Raw = []byte("null")
+		resp = h.Handle(t.Context(), req)
+		require.False(t, resp.Allowed)
+		require.EqualValues(t, http.StatusBadRequest, resp.Result.Code)
 	}
 }
 
@@ -413,6 +431,39 @@ func TestPolicySyncParentReadFailures(t *testing.T) {
 			resp := h.Handle(t.Context(), req)
 			require.False(t, resp.Allowed)
 			require.EqualValues(t, http.StatusInternalServerError, resp.Result.Code)
+			require.Equal(t, "unable to verify policy sync authorization", resp.Result.Message)
 		})
 	}
+}
+
+func TestPolicySyncConcurrentParentReads(t *testing.T) {
+	sweep := policySweep()
+	old := policyItem(sweep)
+	next := old.DeepCopy()
+	next.Status.Guest = policyGuest(policy.GuestSyncPhasePrepared)
+	req := policyRequest(t, old, next, policyOwner)
+	h := policyWebhook(t, sweep)
+	// Every request, including dry runs, needs its own bounded live read.
+	var reads atomic.Int32
+	live := h.apiReader
+	h.apiReader = fake.NewClientBuilder().WithInterceptorFuncs(interceptor.Funcs{
+		Get: func(ctx context.Context, _ client.WithWatch, key client.ObjectKey,
+			obj client.Object, opts ...client.GetOption) error {
+			reads.Add(1)
+			deadline, ok := ctx.Deadline()
+			if !ok || time.Until(deadline) > policySyncParentReadTimeout {
+				return fmt.Errorf("missing or excessive parent read timeout")
+			}
+			return live.Get(ctx, key, obj, opts...)
+		},
+	}).Build()
+	for _, dryRun := range []bool{true, false} {
+		t.Run(fmt.Sprintf("dryRun=%t", dryRun), func(t *testing.T) {
+			t.Parallel()
+			r := req
+			r.DryRun = &dryRun
+			require.True(t, h.Handle(t.Context(), r).Allowed)
+		})
+	}
+	t.Cleanup(func() { require.EqualValues(t, 2, reads.Load()) })
 }

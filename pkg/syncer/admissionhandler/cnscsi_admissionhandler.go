@@ -160,9 +160,6 @@ func startCNSCSIWebhookManager(ctx context.Context, enableWebhookClientCertVerif
 		log.Fatal(err, "unable to set up overall controller manager")
 	}
 
-	k8sClient := mgr.GetClient()
-	cryptoClient := crypto.NewClient(ctx, k8sClient)
-
 	vsphereClusterVersion, err := k8s.GetPreferredVersionForCRD(
 		ctx,
 		mgr.GetConfig(),
@@ -188,6 +185,25 @@ func startCNSCSIWebhookManager(ctx context.Context, enableWebhookClientCertVerif
 		vsphereClusterInformer.Informer().Run(stopCtx.Done())
 	}()
 
+	registerSupervisorWebhooks(ctx, mgr, commonInterface, vsphereClusterCache{
+		store:     vsphereClusterInformer.Informer().GetStore(),
+		hasSynced: vsphereClusterInformer.Informer().HasSynced,
+		version:   vsphereClusterVersion,
+	})
+
+	if err = mgr.Start(stopCtx); err != nil {
+		return fmt.Errorf("unable to run the webhook manager: %w", err)
+	}
+
+	return nil
+}
+
+func registerSupervisorWebhooks(ctx context.Context, mgr manager.Manager,
+	commonInterface commonco.COCommonInterface, clusters vsphereClusterCache) {
+	log := logger.GetLogger(ctx)
+	k8sClient := mgr.GetClient()
+	cryptoClient := crypto.NewClient(ctx, k8sClient)
+
 	log.Infof("registering validating webhook with the endpoint %v", ValidationWebhookPath)
 
 	webhookServer := mgr.GetWebhookServer()
@@ -198,9 +214,9 @@ func startCNSCSIWebhookManager(ctx context.Context, enableWebhookClientCertVerif
 		CryptoClient:            cryptoClient,
 		clientConfig:            mgr.GetConfig(),
 		coCommonInterface:       commonInterface,
-		vsphereClusterStore:     vsphereClusterInformer.Informer().GetStore(),
-		vsphereClusterHasSynced: vsphereClusterInformer.Informer().HasSynced,
-		vsphereClusterVersion:   vsphereClusterVersion,
+		vsphereClusterStore:     clusters.store,
+		vsphereClusterHasSynced: clusters.hasSynced,
+		vsphereClusterVersion:   clusters.version,
 	}})
 
 	log.Infof("registering mutation webhook with the endpoint %v", MutationWebhookPath)
@@ -208,9 +224,9 @@ func startCNSCSIWebhookManager(ctx context.Context, enableWebhookClientCertVerif
 		Client:                  k8sClient,
 		CryptoClient:            cryptoClient,
 		coCommonInterface:       commonInterface,
-		vsphereClusterStore:     vsphereClusterInformer.Informer().GetStore(),
-		vsphereClusterHasSynced: vsphereClusterInformer.Informer().HasSynced,
-		vsphereClusterVersion:   vsphereClusterVersion,
+		vsphereClusterStore:     clusters.store,
+		vsphereClusterHasSynced: clusters.hasSynced,
+		vsphereClusterVersion:   clusters.version,
 	}})
 
 	// This path is registered whether or not the attached-disk snapshot protection capability is on.
@@ -223,16 +239,10 @@ func startCNSCSIWebhookManager(ctx context.Context, enableWebhookClientCertVerif
 	webhookServer.Register(MutateVirtualMachineWebhookPath, &webhook.Admission{
 		Handler: &CSISupervisorVMMutationWebhook{
 			Client:                  k8sClient,
-			vsphereClusterStore:     vsphereClusterInformer.Informer().GetStore(),
-			vsphereClusterHasSynced: vsphereClusterInformer.Informer().HasSynced,
-			vsphereClusterVersion:   vsphereClusterVersion,
+			vsphereClusterStore:     clusters.store,
+			vsphereClusterHasSynced: clusters.hasSynced,
+			vsphereClusterVersion:   clusters.version,
 		}})
-
-	if err = mgr.Start(stopCtx); err != nil {
-		return fmt.Errorf("unable to run the webhook manager: %w", err)
-	}
-
-	return nil
 }
 
 var _ admission.Handler = &CSISupervisorWebhook{}
