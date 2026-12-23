@@ -1,0 +1,156 @@
+/*
+Copyright 2026 The Kubernetes Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package admissionhandler
+
+import (
+	"context"
+	"net/http"
+	"reflect"
+	"slices"
+	"strings"
+
+	admissionv1 "k8s.io/api/admission/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/util/json"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
+
+	cnsoperatorapis "sigs.k8s.io/vsphere-csi-driver/v3/pkg/apis/cnsoperator"
+	policy "sigs.k8s.io/vsphere-csi-driver/v3/pkg/apis/cnsoperator/cnsvolumepolicysync/v1alpha1"
+)
+
+// A namespace can contain multiple VKS clusters. RBAC grants pvCSI patch on the
+// whole item, so enforce ownership even when policy sync is disabled.
+func (h *CSISupervisorWebhook) validatePolicySyncItem(ctx context.Context, req admission.Request) admission.Response {
+	const serviceAccountPrefix = "system:serviceaccount:"
+	const suffix = "-pvcsi"
+	user := req.UserInfo.Username
+	if user == "" {
+		return admission.Denied("missing requester identity")
+	}
+	if !strings.HasPrefix(user, serviceAccountPrefix) || !strings.HasSuffix(user, suffix) {
+		return admission.Allowed("")
+	}
+	if req.Operation != admissionv1.Update || req.SubResource != "" {
+		return admission.Denied("pvCSI may only update policy sync items")
+	}
+
+	var old, next policy.CnsVolumePolicySyncItem
+	before, err := decodePolicySyncItem(req.OldObject.Raw, &old)
+	if err != nil {
+		return admission.Errored(http.StatusBadRequest, err)
+	}
+	after, err := decodePolicySyncItem(req.Object.Raw, &next)
+	if err != nil {
+		return admission.Errored(http.StatusBadRequest, err)
+	}
+	spec := old.Spec
+	if old.Namespace == "" || req.Namespace != old.Namespace || spec.GuestCluster == "" ||
+		spec.GuestClusterID == "" || spec.GuestPVCUID == "" ||
+		user != serviceAccountPrefix+old.Namespace+":"+spec.GuestCluster+suffix {
+		return admission.Denied("pvCSI does not own this policy sync item")
+	}
+	if !reflect.DeepEqual(before, after) {
+		return admission.Denied("pvCSI may only change status.guest")
+	}
+	if old.DeletionTimestamp != nil || !old.Status.State.HoldsSlot() || old.Status.GuestRequestedTime.IsZero() ||
+		old.Status.NativePatch != nil || spec.TargetVAC == "" || spec.ToStoragePolicyID == "" {
+		return admission.Denied("item is not an active guest request")
+	}
+	owner := metav1.GetControllerOf(&old)
+	if spec.SyncName == "" || spec.SyncUID == "" || spec.PVCUID == "" || req.Name != old.Name ||
+		old.Name != policy.ItemName(spec.SyncUID, spec.PVCUID) || owner == nil ||
+		owner.APIVersion != cnsoperatorapis.SchemeGroupVersion.String() || owner.Kind != "CnsVolumePolicySync" ||
+		owner.Name != spec.SyncName || string(owner.UID) != spec.SyncUID {
+		return admission.Denied("item name or controller reference does not match its policy sync")
+	}
+	if !validGuestTransition(old.Status, next.Status.Guest) {
+		return admission.Denied("invalid status.guest transition or guest patch preconditions")
+	}
+
+	// A cached parent could still authorize a response after deletion or recreation.
+	var sweep policy.CnsVolumePolicySync
+	if err := h.apiReader.Get(ctx, client.ObjectKey{Name: spec.SyncName}, &sweep); err != nil {
+		if apierrors.IsNotFound(err) {
+			return admission.Denied("policy sync no longer exists")
+		}
+		return admission.Errored(http.StatusInternalServerError, err)
+	}
+	if sweep.UID != owner.UID || sweep.DeletionTimestamp != nil || sweep.Spec.DryRun ||
+		sweep.Status.Phase != policy.SyncPhaseModifying ||
+		!meta.IsStatusConditionTrue(sweep.Status.Conditions, policy.ConditionScanComplete) {
+		return admission.Denied("policy sync is no longer authorizing guest responses")
+	}
+	return admission.Allowed("")
+}
+
+// Compare the original JSON fields so that even fields unknown to this webhook
+// during an upgrade stay protected. The API server updates managedFields and
+// increments generation for a guest write because the item has no /status.
+func decodePolicySyncItem(raw []byte, item *policy.CnsVolumePolicySyncItem) (map[string]any, error) {
+	var obj map[string]any
+	if err := json.Unmarshal(raw, &obj); err != nil {
+		return nil, err
+	}
+	if err := runtime.DefaultUnstructuredConverter.FromUnstructured(obj, item); err != nil {
+		return nil, err
+	}
+	unstructured.RemoveNestedField(obj, "status", "guest")
+	unstructured.RemoveNestedField(obj, "metadata", "managedFields")
+	unstructured.RemoveNestedField(obj, "metadata", "generation")
+	return obj, nil
+}
+
+func validGuestTransition(status policy.CnsVolumePolicySyncItemStatus, next *policy.GuestSyncStatus) bool {
+	if next == nil || next.LastTransitionTime.IsZero() {
+		return false
+	}
+	switch next.Phase {
+	case policy.GuestSyncPhasePrepared, policy.GuestSyncPhaseApplied:
+		if next.Reason != "" || next.PVUID == "" || next.PVCResourceVersion == "" ||
+			next.TargetVAC == "" || next.TargetVACUID == "" {
+			return false
+		}
+	case policy.GuestSyncPhaseFailed:
+		if !slices.Contains(policy.GuestFailureReasons, string(next.Reason)) {
+			return false
+		}
+	default:
+		return false
+	}
+
+	old := status.Guest
+	if old == nil {
+		return status.State == policy.VolumeSyncStateAwaitingGuest && next.Phase != policy.GuestSyncPhaseApplied
+	}
+	if old.PVUID != next.PVUID || old.PVCResourceVersion != next.PVCResourceVersion ||
+		old.PreviousVAC != next.PreviousVAC || old.TargetVAC != next.TargetVAC || old.TargetVACUID != next.TargetVACUID {
+		return false
+	}
+	switch old.Phase {
+	case policy.GuestSyncPhasePrepared:
+		return next.Phase == policy.GuestSyncPhaseApplied || next.Phase == policy.GuestSyncPhaseFailed
+	case policy.GuestSyncPhaseApplied:
+		return next.Phase == policy.GuestSyncPhaseFailed
+	default:
+		return false
+	}
+}
