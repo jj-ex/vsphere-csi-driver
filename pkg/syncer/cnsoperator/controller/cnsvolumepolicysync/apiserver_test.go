@@ -406,6 +406,102 @@ func TestPolicySyncAPIServer(t *testing.T) {
 		return parent, item
 	}
 
+	t.Run("retire prepared items with damaged ownership", func(t *testing.T) {
+		for _, del := range []bool{false, true} {
+			name := "orphan-abort"
+			if del {
+				name = "noncontroller-delete"
+			}
+			parent, item := createUnlabeledRequest(t, name)
+			item.Labels[policysyncv1alpha1.LabelSyncUID] = item.Spec.SyncUID
+			if del {
+				item.OwnerReferences[0].Controller = new(false)
+			} else {
+				item.OwnerReferences = nil
+			}
+			require.NoError(t, api.Update(ctx, item))
+			if del {
+				require.NoError(t, api.Delete(ctx, parent, client.PropagationPolicy(metav1.DeletePropagationBackground)))
+			}
+			r := &Reconciler{client: api, apiReader: api}
+			key := client.ObjectKeyFromObject(parent)
+			_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: key})
+			require.NoError(t, err)
+			err = api.Get(ctx, key, parent)
+			if del {
+				require.True(t, apierrors.IsNotFound(err))
+			} else {
+				require.NoError(t, err)
+				require.Equal(t, policysyncv1alpha1.SyncPhaseFailed, parent.Status.Phase)
+			}
+			require.NoError(t, api.Get(ctx, client.ObjectKeyFromObject(item), item))
+			require.Equal(t, policysyncv1alpha1.VolumeSyncStateUnresolved, item.Status.State)
+			require.Equal(t, policysyncv1alpha1.ReasonSweepAborted, item.Status.Reason)
+			require.Equal(t, policysyncv1alpha1.GuestSyncPhasePrepared, item.Status.Guest.Phase)
+		}
+	})
+
+	createExtraSuccess := func(t *testing.T, parent *policysyncv1alpha1.CnsVolumePolicySync) {
+		t.Helper()
+		const uid = "extra"
+		it := retirementItem(parent, policysyncv1alpha1.ItemName(string(parent.UID), uid),
+			policysyncv1alpha1.VolumeSyncStateSucceeded)
+		it.Spec.PVCUID = uid
+		it.Spec.PVCName = uid
+		it.Spec.GuestCluster = "guest-" + uid
+		require.NoError(t, controllerutil.SetControllerReference(parent, it, scheme))
+		require.NoError(t, api.Create(ctx, it))
+	}
+	t.Run("retry the first conflicting ambiguity write", func(t *testing.T) {
+		for index, name := range []string{"conflict-initial", "conflict-retirement", "conflict-verification"} {
+			parent, original := createUnlabeledRequest(t, name)
+			key := client.ObjectKeyFromObject(parent)
+			// Make the excess visible for the first time on the selected live list.
+			lists := 0
+			reader := interceptor.NewClient(api, interceptor.Funcs{
+				List: func(ctx context.Context, c client.WithWatch, obj client.ObjectList, opts ...client.ListOption) error {
+					if _, ok := obj.(*policysyncv1alpha1.CnsVolumePolicySyncItemList); ok {
+						lists++
+						if lists == index+1 {
+							createExtraSuccess(t, parent)
+						}
+					}
+					return c.List(ctx, obj, opts...)
+				},
+			})
+			conflicted := false
+			r := &Reconciler{apiReader: reader}
+			r.client = interceptor.NewClient(api, interceptor.Funcs{
+				SubResourceUpdate: func(ctx context.Context, c client.Client, _ string,
+					obj client.Object, opts ...client.SubResourceUpdateOption) error {
+					next := obj.(*policysyncv1alpha1.CnsVolumePolicySync)
+					if conflicted || !meta.IsStatusConditionTrue(next.Status.Conditions,
+						policysyncv1alpha1.ConditionInventoryAmbiguous) {
+						return c.Status().Update(ctx, obj, opts...)
+					}
+					require.NoError(t, c.Get(ctx, key, parent))
+					parent.Annotations = map[string]string{"example.com/another": "writer"}
+					require.NoError(t, c.Update(ctx, parent))
+					err := c.Status().Update(ctx, obj, opts...)
+					require.Truef(t, apierrors.IsConflict(err), "expected real status conflict, got %v", err)
+					conflicted = true
+					require.NoError(t, api.Delete(ctx, original))
+					return err
+				},
+			})
+			_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: key})
+			require.NoError(t, err)
+			require.True(t, conflicted)
+			require.NoError(t, api.Get(ctx, key, parent))
+			require.Equal(t, "writer", parent.Annotations["example.com/another"])
+			require.Equal(t, policysyncv1alpha1.SyncPhaseFailed, parent.Status.Phase)
+			require.True(t, meta.IsStatusConditionTrue(parent.Status.Conditions,
+				policysyncv1alpha1.ConditionInventoryAmbiguous))
+			require.Equal(t, policysyncv1alpha1.SyncSummary{Scanned: 1, Unresolved: 1}, parent.Status.Summary)
+			require.Empty(t, parent.Status.GuestClusters)
+		}
+	})
+
 	t.Run("label loss alone triggers abort and retires the prepared request", func(t *testing.T) {
 		parent, item := createUnlabeledRequest(t, "missing-label")
 		key := client.ObjectKeyFromObject(parent)

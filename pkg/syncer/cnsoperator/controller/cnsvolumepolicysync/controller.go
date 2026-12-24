@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -67,11 +68,14 @@ import (
 )
 
 const (
-	controllerName       = "cnsvolumepolicysync-controller"
-	eventChannelBuffer   = 512
-	pendingRequeuePeriod = 30 * time.Second
-	maxScanRetries       = 5
-	initialScanBackoff   = 5 * time.Second
+	controllerName           = "cnsvolumepolicysync-controller"
+	eventChannelBuffer       = 512
+	pendingRequeuePeriod     = 30 * time.Second
+	blockedRetirementRequeue = 30 * time.Second
+	// Separates the blocked-retirement note from the rest of the Ready message.
+	retirementBlockedMarker = ". Retirement blocked"
+	maxScanRetries          = 5
+	initialScanBackoff      = 5 * time.Second
 )
 
 // Add registers the CnsVolumePolicySync controller with the Manager on Workload clusters when
@@ -346,7 +350,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 		if controllerutil.ContainsFinalizer(syncCR, cnsoperatortypes.CNSVolumePolicySyncFinalizer) {
 			if _, err := r.retireSweepItems(ctx, syncCR, "sweep was deleted"); err != nil {
 				log.Errorf("Failed to retire items for deleting sweep %q: %v", syncCR.Name, err)
-				return reconcile.Result{}, err
+				return retirementFailure(err)
 			}
 			updated := syncCR.DeepCopy()
 			controllerutil.RemoveFinalizer(updated, cnsoperatortypes.CNSVolumePolicySyncFinalizer)
@@ -389,6 +393,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 
 	// 5. Singleton arbitration: at most one sweep may be Scanning or Modifying at a time;
 	// waiting sweeps are served oldest creationTimestamp first (tie-broken by name).
+	resumingScan := syncCR.Status.Phase == policysyncv1alpha1.SyncPhaseScanning
 	if syncCR.Status.Phase == "" || syncCR.Status.Phase == policysyncv1alpha1.SyncPhasePending {
 		blockedBy, err := r.findBlockingSweep(ctx, syncCR)
 		if err != nil {
@@ -408,7 +413,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 
 	// 6. Scanning phase.
 	if !meta.IsStatusConditionTrue(syncCR.Status.Conditions, policysyncv1alpha1.ConditionScanComplete) {
-		if err := r.runScan(ctx, syncCR); err != nil {
+		if err := r.runScan(ctx, syncCR, resumingScan); err != nil {
 			return r.handleScanError(ctx, syncCR, err)
 		}
 		r.mu.Lock()
@@ -689,38 +694,36 @@ func (r *Reconciler) handleScanError(
 func (r *Reconciler) beginInventoryAbort(ctx context.Context,
 	syncCR *policysyncv1alpha1.CnsVolumePolicySync, mismatch *inventoryMismatch,
 ) (reconcile.Result, error) {
-	updated := syncCR.DeepCopy()
-	r.markExcessItems(updated, mismatch.observed)
-	meta.SetStatusCondition(&updated.Status.Conditions, metav1.Condition{
-		Type:               policysyncv1alpha1.ConditionReady,
-		Status:             metav1.ConditionFalse,
-		ObservedGeneration: updated.Generation,
-		LastTransitionTime: metav1.NewTime(r.now()),
-		Reason:             policysyncv1alpha1.ReasonItemsMissing,
-		Message:            mismatch.message,
-	})
-	if err := r.client.Status().Update(ctx, updated); err != nil {
+	if err := r.persistInventoryAbort(ctx, syncCR, *mismatch); err != nil {
 		return reconcile.Result{}, err
 	}
-	return r.finishInventoryAbort(ctx, updated)
+	return r.finishInventoryAbort(ctx, syncCR)
 }
 
 func (r *Reconciler) finishInventoryAbort(ctx context.Context, syncCR *policysyncv1alpha1.CnsVolumePolicySync,
 ) (reconcile.Result, error) {
 	items, err := r.retireSweepItems(ctx, syncCR, "item inventory does not match the completed scan")
 	if err != nil {
-		return reconcile.Result{}, err
+		logger.GetLogger(ctx).Errorf("Failed to retire items for aborting sweep %q: %v", syncCR.Name, err)
+		return retirementFailure(err)
 	}
 	items = nonDeletingItems(items)
 	expected := expectedItemCount(syncCR)
 	status := &syncCR.Status
 	ready := meta.FindStatusCondition(status.Conditions, policysyncv1alpha1.ConditionReady)
-	message := fmt.Sprintf("%s and %d by sweep UID after retirement", ready.Message, len(items))
+	cause, _, _ := strings.Cut(ready.Message, retirementBlockedMarker)
+	message := fmt.Sprintf("%s and %d by sweep UID after retirement", cause, len(items))
 	if meta.IsStatusConditionTrue(status.Conditions, policysyncv1alpha1.ConditionInventoryAmbiguous) {
 		// Without a record of the original PVC set, we cannot tell which
 		// outcomes belong to the scan. Preserve its totals and avoid guessing.
 		message += ". Excess items make the scanned outcomes uncertain"
 		items = nil
+	} else if !syncCR.Spec.AllVolumes {
+		// An out-of-scope request must be retired but cannot account for a scanned PVC.
+		inScope := volumeFilter(syncCR)
+		items = slices.DeleteFunc(items, func(item policysyncv1alpha1.CnsVolumePolicySyncItem) bool {
+			return !inScope(item.Spec.VolumeID)
+		})
 	}
 	status.Summary, status.GuestClusters, status.GuestClustersTruncated, _ =
 		computeSummaryAndGuestClusters(status.Summary, items, syncCR.Spec.DryRun)
@@ -880,8 +883,9 @@ func (r *Reconciler) listRetirementItems(ctx context.Context, syncCR *policysync
 	if err != nil {
 		return nil, err
 	}
-	if syncCR.DeletionTimestamp.IsZero() && r.markExcessItems(syncCR, len(items)) {
-		if err := r.client.Status().Update(ctx, syncCR); err != nil {
+	if syncCR.DeletionTimestamp.IsZero() && len(items) > expectedItemCount(syncCR) {
+		obs := inventoryMismatch{observed: len(items)}
+		if err := r.persistInventoryAbort(ctx, syncCR, obs); err != nil {
 			return nil, err
 		}
 	}
@@ -897,10 +901,19 @@ func (r *Reconciler) retireSweepItems(
 	if err != nil {
 		return nil, err
 	}
-	if err := r.retireItems(ctx, syncCR, items, message); err != nil {
+	blocked, err := r.retireItems(ctx, syncCR, items, message)
+	if len(blocked) > 0 {
+		if noteErr := r.noteBlockedRetirement(ctx, syncCR, blocked); noteErr != nil {
+			return nil, errors.Join(err, noteErr)
+		}
+	}
+	if err != nil {
 		// TODO(next PR): define how to recover from a permanently unwritable
 		// item without releasing the finalizer while a guest can still act.
 		return nil, err
+	}
+	if len(blocked) > 0 {
+		return nil, fmt.Errorf("%w for sweep %q: %s", errRetirementBlocked, syncCR.Name, strings.Join(blocked, ", "))
 	}
 	items, err = r.listRetirementItems(ctx, syncCR)
 	if err != nil {
@@ -926,17 +939,60 @@ func needsRetirement(syncCR *policysyncv1alpha1.CnsVolumePolicySync,
 	return !item.Status.State.IsFinal(syncCR.Spec.DryRun)
 }
 
+var errRetirementBlocked = errors.New("cannot verify ownership of active guest requests")
+
+// Repairing the item enqueues its current owner, so poll the blocked sweep.
+func retirementFailure(err error) (reconcile.Result, error) {
+	if errors.Is(err, errRetirementBlocked) {
+		return reconcile.Result{RequeueAfter: blockedRetirementRequeue}, nil
+	}
+	return reconcile.Result{}, err
+}
+
+// noteBlockedRetirement tells the sweep's owner which items hold up the queue.
+// The reason is unchanged because an abort is recognized by it.
+func (r *Reconciler) noteBlockedRetirement(ctx context.Context,
+	syncCR *policysyncv1alpha1.CnsVolumePolicySync, blocked []string,
+) error {
+	updated := syncCR.DeepCopy()
+	ready := meta.FindStatusCondition(updated.Status.Conditions, policysyncv1alpha1.ConditionReady)
+	if ready == nil {
+		return nil
+	}
+	cause, _, _ := strings.Cut(ready.Message, retirementBlockedMarker)
+	message := policysyncv1alpha1.TruncateMessage(cause + retirementBlockedMarker +
+		" by active guest requests with conflicting ownership: " +
+		strings.Join(blocked, ", "))
+	if message == ready.Message {
+		return nil
+	}
+	ready.Message = message
+	if err := r.client.Status().Update(ctx, updated); err != nil {
+		return err
+	}
+	*syncCR = *updated
+	return nil
+}
+
 // retireItems withdraws authorization while preserving outcomes and dry-run plans.
+// It returns the active items it must not touch because their ownership conflicts.
 func (r *Reconciler) retireItems(ctx context.Context, syncCR *policysyncv1alpha1.CnsVolumePolicySync,
 	items []policysyncv1alpha1.CnsVolumePolicySyncItem, message string,
-) error {
+) ([]string, error) {
+	var blocked []string
 	var failures []error
 	for i := range items {
 		if ctx.Err() != nil {
-			return ctx.Err()
+			return nil, ctx.Err()
 		}
 		item := &items[i]
 		if !needsRetirement(syncCR, item) {
+			continue
+		}
+		if !itemBelongsToSweep(item, syncCR) && !orphanForRetirement(item, syncCR) {
+			// An active request with conflicting ownership must block release,
+			// but must not prevent retirement of other verified requests.
+			blocked = append(blocked, item.Namespace+"/"+item.Name)
 			continue
 		}
 		state := policysyncv1alpha1.VolumeSyncStateSkipped
@@ -950,5 +1006,5 @@ func (r *Reconciler) retireItems(ctx context.Context, syncCR *policysyncv1alpha1
 		}
 	}
 
-	return errors.Join(failures...)
+	return blocked, errors.Join(failures...)
 }

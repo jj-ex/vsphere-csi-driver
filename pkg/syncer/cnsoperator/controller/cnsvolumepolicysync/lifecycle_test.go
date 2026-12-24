@@ -60,6 +60,7 @@ func retirementItem(sweep *policysyncv1alpha1.CnsVolumePolicySync, name string,
 func TestListItemsForSyncPagesAndOrphans(t *testing.T) {
 	sweep := &policysyncv1alpha1.CnsVolumePolicySync{
 		ObjectMeta: metav1.ObjectMeta{Name: "sweep", UID: "sweep-uid"},
+		Spec:       policysyncv1alpha1.CnsVolumePolicySyncSpec{AllVolumes: true},
 	}
 	owned := retirementItem(sweep, "owned", policysyncv1alpha1.VolumeSyncStateInProgress)
 	h := newTestHarness(t, nil, []client.Object{sweep, owned}, nil)
@@ -429,7 +430,8 @@ func TestInterruptedScanCountsUnlabeledItemAfterPVCDeletion(t *testing.T) {
 		Spec:   policysyncv1alpha1.CnsVolumePolicySyncSpec{AllVolumes: true},
 		Status: policysyncv1alpha1.CnsVolumePolicySyncStatus{Phase: policysyncv1alpha1.SyncPhaseScanning},
 	}
-	item := retirementItem(sweep, "earlier", policysyncv1alpha1.VolumeSyncStatePlanned)
+	item := retirementItem(sweep, policysyncv1alpha1.ItemName("uid", "claim-uid"),
+		policysyncv1alpha1.VolumeSyncStatePlanned)
 	delete(item.Labels, policysyncv1alpha1.LabelSyncUID)
 	h := newTestHarness(t, nil, []client.Object{sweep, item}, nil)
 	_, err := h.reconcile(sweep.Name)
