@@ -67,6 +67,9 @@ func (p SyncPhase) IsTerminal() bool {
 const (
 	// ConditionScanComplete is True once every item of the sweep has been created.
 	ConditionScanComplete = "ScanComplete"
+	// ConditionInventoryAmbiguous stays True once the sweep has seen more items than
+	// the completed scan accounts for, even if some items disappear during retirement.
+	ConditionInventoryAmbiguous = "InventoryAmbiguous"
 	// ConditionReady summarizes the sweep. It is False while the sweep is running or queued and
 	// True when the sweep is Completed (for a dry run: once the scan is done).
 	ConditionReady = "Ready"
@@ -88,6 +91,8 @@ const (
 	ReasonScanFailed = "ScanFailed"
 	// ReasonItemsMissing records a mismatch with the completed scan, including during retirement.
 	ReasonItemsMissing = "ItemsMissing"
+	// ReasonExcessItems means the original set of scanned items cannot be identified.
+	ReasonExcessItems = "ExcessItems"
 )
 
 // CnsVolumePolicySyncSpec selects what one sweep covers and how it runs. The spec is immutable:

@@ -31,6 +31,7 @@ import (
 	apiextensionsclient "k8s.io/apiextensions-api/pkg/client/clientset/clientset"
 	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -440,6 +441,45 @@ func TestPolicySyncAPIServer(t *testing.T) {
 		assert.Equal(t, policysyncv1alpha1.VolumeSyncStateUnresolved, item.Status.State)
 		assert.Equal(t, policysyncv1alpha1.ReasonSweepAborted, item.Status.Reason)
 		assert.True(t, equality.Semantic.DeepEqual(&prepared, item.Status.Guest))
+	})
+
+	t.Run("a deleting original and a surviving success remain ambiguous after restart", func(t *testing.T) {
+		parent, original := createUnlabeledRequest(t, "excess-conflict")
+		req := reconcile.Request{NamespacedName: client.ObjectKeyFromObject(parent)}
+		require.NoError(t, api.Delete(ctx, original, client.PropagationPolicy(metav1.DeletePropagationForeground)))
+		extra := retirementItem(parent, "extra", policysyncv1alpha1.VolumeSyncStateSucceeded)
+		extra.Spec.PVCUID, extra.Spec.GuestCluster = "extra-uid", "other-guest"
+		extra.Name = policysyncv1alpha1.ItemName(extra.Spec.SyncUID, extra.Spec.PVCUID)
+		require.NoError(t, controllerutil.SetControllerReference(parent, extra, scheme))
+		require.NoError(t, api.Create(ctx, extra))
+
+		r := &Reconciler{apiReader: api}
+		r.client = interceptor.NewClient(api, interceptor.Funcs{
+			Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+				require.Equal(t, original.Name, obj.GetName())
+				require.NoError(t, c.Update(ctx, obj, opts...))
+				// Finish the original's deletion and force a conflict on the final sweep status.
+				require.True(t, controllerutil.RemoveFinalizer(obj, metav1.FinalizerDeleteDependents))
+				require.NoError(t, c.Update(ctx, obj))
+				require.NoError(t, c.Get(ctx, req.NamespacedName, parent))
+				require.True(t, parent.IsAborting())
+				require.True(t, meta.IsStatusConditionTrue(parent.Status.Conditions,
+					policysyncv1alpha1.ConditionInventoryAmbiguous))
+				parent.Annotations = map[string]string{"example.com/concurrent": "true"}
+				return c.Update(ctx, parent)
+			},
+		})
+		_, err := r.Reconcile(ctx, req)
+		require.Truef(t, apierrors.IsConflict(err), "expected parent conflict, got %v", err)
+		require.True(t, apierrors.IsNotFound(api.Get(ctx, client.ObjectKeyFromObject(original), original)))
+
+		restarted := &Reconciler{client: api, apiReader: api}
+		_, err = restarted.Reconcile(ctx, req)
+		require.NoError(t, err)
+		require.NoError(t, api.Get(ctx, req.NamespacedName, parent))
+		require.Equal(t, policysyncv1alpha1.SyncPhaseFailed, parent.Status.Phase)
+		assert.Equal(t, policysyncv1alpha1.SyncSummary{Scanned: 1, Unresolved: 1}, parent.Status.Summary)
+		assert.Empty(t, parent.Status.GuestClusters)
 	})
 
 	t.Run("restoring a label after a status conflict cannot undo retirement", func(t *testing.T) {

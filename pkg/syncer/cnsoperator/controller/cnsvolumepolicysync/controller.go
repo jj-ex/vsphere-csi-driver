@@ -425,13 +425,13 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 	items = nonDeletingItems(items)
 	cacheLagged := len(items) != expectedItemCount(syncCR)
 	live := cacheLagged || syncCR.Spec.DryRun || canStartItems(syncCR, items) || hasAbortedItem(items)
-	var mismatch string
+	var mismatch *inventoryMismatch
 	if live {
 		items, mismatch, err = r.liveInventory(ctx, syncCR)
 		if err != nil {
 			return reconcile.Result{}, err
 		}
-		if mismatch != "" {
+		if mismatch != nil {
 			return r.beginInventoryAbort(ctx, syncCR, mismatch)
 		}
 		if syncCR.Spec.DryRun && cacheLagged {
@@ -455,7 +455,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 			if listErr != nil {
 				return reconcile.Result{}, listErr
 			}
-			if mismatch != "" {
+			if mismatch != nil {
 				return r.beginInventoryAbort(ctx, syncCR, mismatch)
 			}
 			items = current
@@ -482,7 +482,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 		if err != nil {
 			return reconcile.Result{}, err
 		}
-		if mismatch != "" {
+		if mismatch != nil {
 			return r.beginInventoryAbort(ctx, syncCR, mismatch)
 		}
 		if !allItemsTerminal(items) {
@@ -687,16 +687,17 @@ func (r *Reconciler) handleScanError(
 // Persist the decision before changing any item. Keep the active phase so
 // the singleton queue stays blocked until retirement has been verified.
 func (r *Reconciler) beginInventoryAbort(ctx context.Context,
-	syncCR *policysyncv1alpha1.CnsVolumePolicySync, message string,
+	syncCR *policysyncv1alpha1.CnsVolumePolicySync, mismatch *inventoryMismatch,
 ) (reconcile.Result, error) {
 	updated := syncCR.DeepCopy()
+	r.markExcessItems(updated, mismatch.observed)
 	meta.SetStatusCondition(&updated.Status.Conditions, metav1.Condition{
 		Type:               policysyncv1alpha1.ConditionReady,
 		Status:             metav1.ConditionFalse,
 		ObservedGeneration: updated.Generation,
 		LastTransitionTime: metav1.NewTime(r.now()),
 		Reason:             policysyncv1alpha1.ReasonItemsMissing,
-		Message:            message,
+		Message:            mismatch.message,
 	})
 	if err := r.client.Status().Update(ctx, updated); err != nil {
 		return reconcile.Result{}, err
@@ -715,7 +716,7 @@ func (r *Reconciler) finishInventoryAbort(ctx context.Context, syncCR *policysyn
 	status := &syncCR.Status
 	ready := meta.FindStatusCondition(status.Conditions, policysyncv1alpha1.ConditionReady)
 	message := fmt.Sprintf("%s and %d by sweep UID after retirement", ready.Message, len(items))
-	if len(items) > expected {
+	if meta.IsStatusConditionTrue(status.Conditions, policysyncv1alpha1.ConditionInventoryAmbiguous) {
 		// Without a record of the original PVC set, we cannot tell which
 		// outcomes belong to the scan. Preserve its totals and avoid guessing.
 		message += ". Excess items make the scanned outcomes uncertain"
@@ -853,12 +854,46 @@ func extractPVC(obj interface{}) *corev1.PersistentVolumeClaim {
 	return pvc
 }
 
+// Record the first excess count. A later list with the expected count cannot
+// establish that the survivors are the original items.
+func (r *Reconciler) markExcessItems(syncCR *policysyncv1alpha1.CnsVolumePolicySync, observed int) bool {
+	expected := expectedItemCount(syncCR)
+	if observed <= expected || meta.IsStatusConditionTrue(syncCR.Status.Conditions,
+		policysyncv1alpha1.ConditionInventoryAmbiguous) {
+		return false
+	}
+	return meta.SetStatusCondition(&syncCR.Status.Conditions, metav1.Condition{
+		Type:               policysyncv1alpha1.ConditionInventoryAmbiguous,
+		Status:             metav1.ConditionTrue,
+		ObservedGeneration: syncCR.Generation,
+		LastTransitionTime: metav1.NewTime(r.now()),
+		Reason:             policysyncv1alpha1.ReasonExcessItems,
+		Message:            fmt.Sprintf("expected %d items, found %d by sweep UID", expected, observed),
+	})
+}
+
+// Excess items can first appear on either retirement list. Save the evidence
+// before an item update or verification failure can force a retry.
+func (r *Reconciler) listRetirementItems(ctx context.Context, syncCR *policysyncv1alpha1.CnsVolumePolicySync,
+) ([]policysyncv1alpha1.CnsVolumePolicySyncItem, error) {
+	items, err := r.listItemsBySyncUID(ctx, syncCR)
+	if err != nil {
+		return nil, err
+	}
+	if syncCR.DeletionTimestamp.IsZero() && r.markExcessItems(syncCR, len(items)) {
+		if err := r.client.Status().Update(ctx, syncCR); err != nil {
+			return nil, err
+		}
+	}
+	return items, nil
+}
+
 // retireSweepItems returns the verified inventory for failure accounting.
 // Neither a failed sweep nor a released finalizer may leave active requests.
 func (r *Reconciler) retireSweepItems(
 	ctx context.Context, syncCR *policysyncv1alpha1.CnsVolumePolicySync, message string,
 ) ([]policysyncv1alpha1.CnsVolumePolicySyncItem, error) {
-	items, err := r.listItemsBySyncUID(ctx, syncCR)
+	items, err := r.listRetirementItems(ctx, syncCR)
 	if err != nil {
 		return nil, err
 	}
@@ -867,7 +902,7 @@ func (r *Reconciler) retireSweepItems(
 		// item without releasing the finalizer while a guest can still act.
 		return nil, err
 	}
-	items, err = r.listItemsBySyncUID(ctx, syncCR)
+	items, err = r.listRetirementItems(ctx, syncCR)
 	if err != nil {
 		return nil, err
 	}

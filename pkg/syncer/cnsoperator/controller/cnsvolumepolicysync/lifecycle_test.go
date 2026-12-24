@@ -506,6 +506,84 @@ func TestExcessItemsFailSweepAndReleaseQueue(t *testing.T) {
 	}
 }
 
+func TestExcessItemsSurviveConcurrentDeletionAndRestart(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		list int
+	}{
+		{"initial inventory", 1},
+		{"before retirement", 2},
+		{"verification", 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sweep := &policysyncv1alpha1.CnsVolumePolicySync{
+				ObjectMeta: metav1.ObjectMeta{Name: "sweep", UID: "uid",
+					Finalizers: []string{cnsoperatortypes.CNSVolumePolicySyncFinalizer}},
+				Spec: policysyncv1alpha1.CnsVolumePolicySyncSpec{AllVolumes: true},
+				Status: policysyncv1alpha1.CnsVolumePolicySyncStatus{
+					Phase:   policysyncv1alpha1.SyncPhaseModifying,
+					Summary: policysyncv1alpha1.SyncSummary{Scanned: 2, InSync: 1},
+					Conditions: []metav1.Condition{{
+						Type: policysyncv1alpha1.ConditionScanComplete, Status: metav1.ConditionTrue,
+					}},
+				},
+			}
+			original := retirementItem(sweep, "original", policysyncv1alpha1.VolumeSyncStateInProgress)
+			delete(original.Labels, policysyncv1alpha1.LabelSyncUID)
+			h := newTestHarness(t, nil, []client.Object{sweep, original}, nil)
+			extra := retirementItem(sweep, "extra", policysyncv1alpha1.VolumeSyncStatePlanned)
+			extra.OwnerReferences = original.OwnerReferences
+			extra.Spec.PVCUID, extra.Spec.GuestCluster = "other-uid", "other-guest"
+
+			// Only one live snapshot sees both items. The original disappears
+			// before the controller can use that snapshot or retry retirement.
+			lists := 0
+			h.reconciler.apiReader = interceptor.NewClient(h.ctrlClient, interceptor.Funcs{
+				List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+					lists++
+					if lists != tc.list {
+						return c.List(ctx, list, opts...)
+					}
+					require.NoError(t, c.Create(ctx, extra))
+					require.NoError(t, c.List(ctx, list, opts...))
+					return c.Delete(ctx, original)
+				},
+			})
+			h.reconciler.client = interceptor.NewClient(h.ctrlClient, interceptor.Funcs{
+				Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+					if obj.GetName() == extra.Name {
+						return errors.New("interrupted retirement")
+					}
+					return c.Update(ctx, obj, opts...)
+				},
+			})
+			_, err := h.reconcile(sweep.Name)
+			if tc.list == 3 {
+				require.ErrorContains(t, err, "nonfinal item")
+			} else {
+				require.ErrorContains(t, err, "interrupted retirement")
+			}
+			aborting := h.getSync(sweep.Name)
+			require.True(t, aborting.IsAborting())
+			ambiguous := meta.FindStatusCondition(aborting.Status.Conditions, policysyncv1alpha1.ConditionInventoryAmbiguous)
+			require.NotNil(t, ambiguous)
+			assert.Equal(t, metav1.ConditionTrue, ambiguous.Status)
+			assert.Equal(t, policysyncv1alpha1.ReasonExcessItems, ambiguous.Reason)
+			assert.Contains(t, ambiguous.Message, "2 by sweep UID")
+
+			h.reconciler = &Reconciler{client: h.ctrlClient, apiReader: h.ctrlClient}
+			_, err = h.reconcile(sweep.Name)
+			require.NoError(t, err)
+			status := h.getSync(sweep.Name).Status
+			require.Equal(t, policysyncv1alpha1.SyncPhaseFailed, status.Phase)
+			assert.Equal(t, policysyncv1alpha1.SyncSummary{Scanned: 2, InSync: 1, Unresolved: 1}, status.Summary)
+			assert.Empty(t, status.GuestClusters)
+			require.NoError(t, h.ctrlClient.Get(t.Context(), client.ObjectKeyFromObject(extra), extra))
+			assert.Equal(t, policysyncv1alpha1.ReasonSweepAborted, extra.Status.Reason)
+		})
+	}
+}
+
 func TestResumeRetirementFromOlderController(t *testing.T) {
 	sweep := &policysyncv1alpha1.CnsVolumePolicySync{
 		ObjectMeta: metav1.ObjectMeta{Name: "sweep", UID: "uid",

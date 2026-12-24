@@ -109,14 +109,22 @@ func hasAbortedItem(items []policysyncv1alpha1.CnsVolumePolicySyncItem) bool {
 	return false
 }
 
+type inventoryMismatch struct {
+	message  string
+	observed int
+}
+
 // Verify both the live inventory and the labels used for cached tracking. Extra
 // items can hide a missing label even when the cache contains the expected count.
 func (r *Reconciler) liveInventory(ctx context.Context, syncCR *policysyncv1alpha1.CnsVolumePolicySync,
-) ([]policysyncv1alpha1.CnsVolumePolicySyncItem, string, error) {
+) ([]policysyncv1alpha1.CnsVolumePolicySyncItem, *inventoryMismatch, error) {
 	items, err := r.listItemsBySyncUID(ctx, syncCR)
 	if err != nil {
-		return nil, "", err
+		return nil, nil, err
 	}
+	// A deleting item no longer counts toward progress, but still proves
+	// the inventory exceeded the scan if another item has taken its place.
+	observed := len(items)
 	items = nonDeletingItems(items)
 	tracked := 0
 	for i := range items {
@@ -125,13 +133,19 @@ func (r *Reconciler) liveInventory(ctx context.Context, syncCR *policysyncv1alph
 		}
 	}
 	expected := expectedItemCount(syncCR)
-	if tracked != expected || len(items) != expected {
-		return nil, fmt.Sprintf("expected %d items from the completed scan, found %d by label", expected, tracked), nil
+	if tracked != expected || observed != expected {
+		return nil, &inventoryMismatch{
+			message:  fmt.Sprintf("expected %d items from the completed scan, found %d by label", expected, tracked),
+			observed: observed,
+		}, nil
 	}
 	if hasAbortedItem(items) {
-		return nil, fmt.Sprintf("retirement already started, found %d items by label", tracked), nil
+		return nil, &inventoryMismatch{
+			message:  fmt.Sprintf("retirement already started, found %d items by label", tracked),
+			observed: observed,
+		}, nil
 	}
-	return items, "", nil
+	return items, nil, nil
 }
 
 func nonDeletingItems(items []policysyncv1alpha1.CnsVolumePolicySyncItem) []policysyncv1alpha1.CnsVolumePolicySyncItem {
