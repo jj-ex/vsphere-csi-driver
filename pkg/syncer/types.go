@@ -17,6 +17,7 @@ limitations under the License.
 package syncer
 
 import (
+	"context"
 	"sync"
 	"time"
 
@@ -138,6 +139,9 @@ type metadataSyncInformer struct {
 	vaLister          storagelistersv1.VolumeAttachmentLister
 	podLister         corelisters.PodLister
 	coCommonInterface commonco.COCommonInterface
+
+	// Cancel the current guest watcher under runtimeconfig.LockReload when replacing clients.
+	guestPolicySyncCancel context.CancelFunc
 	// fileVolumeClient is a controller-runtime client for reading FileVolume CRs
 	// (fvs.vcf.broadcom.com/v1alpha1). Initialized only when IsVsanFileVolumeServiceEnabled
 	// is true; nil otherwise.

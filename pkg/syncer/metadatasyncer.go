@@ -1001,6 +1001,14 @@ func InitMetadataSyncer(ctx context.Context, clusterFlavor cnstypes.CnsClusterFl
 		return logger.LogNewError(log, "Failed to sync informer caches")
 	}
 	log.Infof("Initialized metadata syncer")
+	if metadataSyncer.clusterFlavor == cnstypes.CnsClusterFlavorGuest {
+		stopPolicySync := startGuestPolicySync(ctx, stopCh, IsCNSBatchRelocatePolicySyncEnabled,
+			IsVMPVCStoragePolicyMutabilityEnabled, func(ctx context.Context) {
+				runGuestPolicySync(ctx, metadataSyncer, guestPolicySyncVACServed, cnsconfig.GetSupervisorNamespace,
+					common.DefaultFeatureEnablementCheckInterval)
+			})
+		defer stopPolicySync()
+	}
 
 	// Recover migration watchers for existing PVCs with migration annotations.
 	// This ensures that migration watchers are properly started after syncer restart.
@@ -3205,17 +3213,18 @@ func ReloadConfiguration(metadataSyncer *metadataSyncInformer, reconnectToVCFrom
 	if metadataSyncer.clusterFlavor == cnstypes.CnsClusterFlavorGuest {
 		var err error
 		restClientConfig := k8s.GetRestClientConfigForSupervisor(ctx,
-			cfg.GC.Endpoint, metadataSyncer.configInfo.GetCfg().GC.Port)
-		metadataSyncer.cnsOperatorClient, err = k8s.NewClientForGroup(ctx,
+			cfg.GC.Endpoint, cfg.GC.Port)
+		cnsClient, err := k8s.NewClientForGroup(ctx,
 			restClientConfig, cnsoperatorv1alpha1.GroupName)
 		if err != nil {
 			return logger.LogNewErrorf(log, "failed to create cns operator client. Err: %v", err)
 		}
 
-		metadataSyncer.supervisorClient, err = k8s.NewSupervisorClient(ctx, restClientConfig)
+		supervisorClient, err := k8s.NewSupervisorClient(ctx, restClientConfig)
 		if err != nil {
 			return logger.LogNewErrorf(log, "failed to create supervisorClient. Error: %+v", err)
 		}
+		metadataSyncer.replaceGuestSupervisorClients(cfg, supervisorClient, cnsClient)
 	}
 
 	if metadataSyncer.clusterFlavor != cnstypes.CnsClusterFlavorWorkload &&
