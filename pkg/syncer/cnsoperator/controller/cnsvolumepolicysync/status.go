@@ -48,7 +48,7 @@ const (
 	eventReasonUnmatchedVolumeIDs  = "UnmatchedVolumeIDs"
 )
 
-// listItemsForSync uses the tracking label for scanning and normal reconciliation.
+// listItemsForSync uses the tracking label for cached progress updates.
 func listItemsForSync(
 	ctx context.Context,
 	reader client.Reader,
@@ -59,20 +59,13 @@ func listItemsForSync(
 		client.MatchingLabels{policysyncv1alpha1.LabelSyncUID: string(syncCR.UID)})
 }
 
-// Both retirement passes must find prepared requests even after label loss.
-// Only the deleting sweep's finalizer also retires items pending deletion.
-func (r *Reconciler) listItemsForRetirement(
+// A mutable tracking label can disappear between scan attempts or during retirement.
+// Use the immutable sweep UID for every live inventory, including items pending deletion.
+func (r *Reconciler) listItemsBySyncUID(
 	ctx context.Context, syncCR *policysyncv1alpha1.CnsVolumePolicySync,
 ) ([]policysyncv1alpha1.CnsVolumePolicySyncItem, error) {
-	items, err := listSelectedItemsForSync(ctx, r.apiReader, syncCR, itemListPageSize,
+	return listSelectedItemsForSync(ctx, r.apiReader, syncCR, itemListPageSize,
 		client.MatchingFields{"spec.syncUID": string(syncCR.UID)})
-	if err != nil {
-		return nil, err
-	}
-	if syncCR.DeletionTimestamp.IsZero() {
-		items = nonDeletingItems(items)
-	}
-	return items, nil
 }
 
 // Use limit zero with the manager cache. Only a live reader supports pagination.
@@ -105,19 +98,40 @@ func listSelectedItemsForSync(
 	}
 }
 
-// listNonDeletingItemsForSync treats items pending deletion as missing after the scan.
-// Keep them visible to the sweep finalizer so it can retire outstanding requests.
-func listNonDeletingItemsForSync(
-	ctx context.Context,
-	reader client.Reader,
-	syncCR *policysyncv1alpha1.CnsVolumePolicySync,
-	limit client.Limit,
-) ([]policysyncv1alpha1.CnsVolumePolicySyncItem, error) {
-	items, err := listItemsForSync(ctx, reader, syncCR, limit)
-	if err != nil {
-		return nil, err
+// Older controllers could retire items before recording the abort on the
+// parent. Recover those sweeps even if all tracking labels have been restored.
+func hasAbortedItem(items []policysyncv1alpha1.CnsVolumePolicySyncItem) bool {
+	for i := range items {
+		if items[i].Status.Reason == policysyncv1alpha1.ReasonSweepAborted {
+			return true
+		}
 	}
-	return nonDeletingItems(items), nil
+	return false
+}
+
+// Verify both the live inventory and the labels used for cached tracking. Extra
+// items can hide a missing label even when the cache contains the expected count.
+func (r *Reconciler) liveInventory(ctx context.Context, syncCR *policysyncv1alpha1.CnsVolumePolicySync,
+) ([]policysyncv1alpha1.CnsVolumePolicySyncItem, string, error) {
+	items, err := r.listItemsBySyncUID(ctx, syncCR)
+	if err != nil {
+		return nil, "", err
+	}
+	items = nonDeletingItems(items)
+	tracked := 0
+	for i := range items {
+		if items[i].Labels[policysyncv1alpha1.LabelSyncUID] == string(syncCR.UID) {
+			tracked++
+		}
+	}
+	expected := expectedItemCount(syncCR)
+	if tracked != expected || len(items) != expected {
+		return nil, fmt.Sprintf("expected %d items from the completed scan, found %d by label", expected, tracked), nil
+	}
+	if hasAbortedItem(items) {
+		return nil, fmt.Sprintf("retirement already started, found %d items by label", tracked), nil
+	}
+	return items, "", nil
 }
 
 func nonDeletingItems(items []policysyncv1alpha1.CnsVolumePolicySyncItem) []policysyncv1alpha1.CnsVolumePolicySyncItem {
@@ -132,8 +146,17 @@ func nonDeletingItems(items []policysyncv1alpha1.CnsVolumePolicySyncItem) []poli
 func orphanForRetirement(item *policysyncv1alpha1.CnsVolumePolicySyncItem,
 	syncCR *policysyncv1alpha1.CnsVolumePolicySync,
 ) bool {
-	return !syncCR.DeletionTimestamp.IsZero() && len(item.OwnerReferences) == 0 &&
-		item.Spec.SyncUID == string(syncCR.UID) && item.Spec.SyncName == syncCR.Name && item.Spec.PVCUID != "" &&
+	if syncCR.DeletionTimestamp.IsZero() || metav1.GetControllerOfNoCopy(item) != nil {
+		return false
+	}
+	// Orphan propagation removes only this sweep's reference. Unrelated
+	// non-controller references may remain, but never adopt another sweep's item.
+	for _, owner := range item.OwnerReferences {
+		if owner.Kind == "CnsVolumePolicySync" {
+			return false
+		}
+	}
+	return item.Spec.SyncUID == string(syncCR.UID) && item.Spec.SyncName == syncCR.Name && item.Spec.PVCUID != "" &&
 		item.Name == policysyncv1alpha1.ItemName(item.Spec.SyncUID, item.Spec.PVCUID)
 }
 

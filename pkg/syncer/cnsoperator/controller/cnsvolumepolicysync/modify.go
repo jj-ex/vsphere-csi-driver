@@ -36,6 +36,7 @@ import (
 	apitypes "k8s.io/apimachinery/pkg/types"
 	restclient "k8s.io/client-go/rest"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 
 	policysyncv1alpha1 "sigs.k8s.io/vsphere-csi-driver/v3/pkg/apis/cnsoperator/cnsvolumepolicysync/v1alpha1"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/cns-lib/crypto"
@@ -43,6 +44,7 @@ import (
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/utils"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/csi/service/common"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/csi/service/logger"
+	cnsoperatortypes "sigs.k8s.io/vsphere-csi-driver/v3/pkg/syncer/cnsoperator/types"
 )
 
 const (
@@ -459,7 +461,8 @@ func (r *Reconciler) checkSweepActive(ctx context.Context, syncCR *policysyncv1a
 	if err != nil {
 		return fmt.Errorf("failed to check whether sweep %q is active: %w", syncCR.Name, err)
 	}
-	if live.UID != syncCR.UID || !live.AllowsModification() {
+	if live.UID != syncCR.UID || !live.AllowsModification() ||
+		!controllerutil.ContainsFinalizer(live, cnsoperatortypes.CNSVolumePolicySyncFinalizer) {
 		return errSweepStopped
 	}
 	return nil

@@ -40,6 +40,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
 	"sigs.k8s.io/controller-runtime/pkg/metrics/server"
@@ -158,9 +159,20 @@ func TestPolicySyncAPIServer(t *testing.T) {
 		status.XValidations = nil
 		root.Properties["status"] = status
 		root.XValidations = nil
+		before.Spec.Versions[0].SelectableFields = nil
 		_, err = extensions.Update(ctx, before, metav1.UpdateOptions{})
 		require.NoError(t, err)
 
+		listByUID := func() ([]policysyncv1alpha1.CnsVolumePolicySyncItem, error) {
+			var list policysyncv1alpha1.CnsVolumePolicySyncItemList
+			err := api.List(ctx, &list, client.MatchingFields{"spec.syncUID": string(sweep.UID)})
+			return list.Items, err
+		}
+		// Wait until the API server serves the old schema before storing the legacy item.
+		require.Eventually(t, func() bool {
+			_, err := listByUID()
+			return apierrors.IsBadRequest(err)
+		}, 5*time.Second, 50*time.Millisecond)
 		legacy := retirementItem(sweep, "legacy", policysyncv1alpha1.VolumeSyncStateInProgress)
 		legacy.Annotations = map[string]string{legacyPatchVersion: "123"}
 		require.NoError(t, controllerutil.SetControllerReference(sweep, legacy, scheme))
@@ -173,6 +185,10 @@ func TestPolicySyncAPIServer(t *testing.T) {
 		require.Eventually(t, func() bool { return !probe() }, 5*time.Second, 50*time.Millisecond)
 		install(t)
 		require.Eventually(t, probe, 5*time.Second, 50*time.Millisecond)
+		require.Eventually(t, func() bool {
+			items, err := listByUID()
+			return err == nil && len(items) == 1 && items[0].UID == legacy.UID
+		}, 5*time.Second, 50*time.Millisecond)
 		var got policysyncv1alpha1.CnsVolumePolicySyncItem
 		require.NoError(t, api.Get(ctx, client.ObjectKeyFromObject(legacy), &got))
 		assert.Equal(t, legacy.UID, got.UID)
@@ -406,6 +422,56 @@ func TestPolicySyncAPIServer(t *testing.T) {
 		assert.True(t, equality.Semantic.DeepEqual(&prepared, item.Status.Guest))
 	})
 
+	t.Run("retire a deleting prepared request without counting it twice", func(t *testing.T) {
+		parent, item := createUnlabeledRequest(t, "deleting-prepared")
+		item.Labels[policysyncv1alpha1.LabelSyncUID] = item.Spec.SyncUID
+		require.NoError(t, api.Update(ctx, item))
+		require.NoError(t, api.Delete(ctx, item, client.PropagationPolicy(metav1.DeletePropagationForeground)))
+		key := client.ObjectKeyFromObject(parent)
+		r := &Reconciler{client: api, apiReader: api}
+		_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: key})
+		require.NoError(t, err)
+		require.NoError(t, api.Get(ctx, key, parent))
+		require.Equal(t, policysyncv1alpha1.SyncPhaseFailed, parent.Status.Phase)
+		assert.Equal(t, policysyncv1alpha1.SyncSummary{Scanned: 1, Unresolved: 1}, parent.Status.Summary)
+		assert.Empty(t, parent.Status.GuestClusters)
+		require.NoError(t, api.Get(ctx, client.ObjectKeyFromObject(item), item))
+		require.False(t, item.DeletionTimestamp.IsZero())
+		assert.Equal(t, policysyncv1alpha1.VolumeSyncStateUnresolved, item.Status.State)
+		assert.Equal(t, policysyncv1alpha1.ReasonSweepAborted, item.Status.Reason)
+		assert.True(t, equality.Semantic.DeepEqual(&prepared, item.Status.Guest))
+	})
+
+	t.Run("restoring a label after a status conflict cannot undo retirement", func(t *testing.T) {
+		parent, item := createUnlabeledRequest(t, "abort-conflict")
+		req := reconcile.Request{NamespacedName: client.ObjectKeyFromObject(parent)}
+		r := &Reconciler{client: api, apiReader: api}
+		// Force a real conflict on the final status update after retirement.
+		r.client = interceptor.NewClient(api, interceptor.Funcs{
+			Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+				require.NoError(t, c.Update(ctx, obj, opts...))
+				require.NoError(t, c.Get(ctx, req.NamespacedName, parent))
+				require.True(t, parent.IsAborting())
+				require.False(t, parent.AllowsModification())
+				parent.Annotations = map[string]string{"example.com/concurrent": "true"}
+				return c.Update(ctx, parent)
+			},
+		})
+		_, err := r.Reconcile(ctx, req)
+		require.Truef(t, apierrors.IsConflict(err), "expected parent conflict, got %v", err)
+		require.NoError(t, api.Get(ctx, client.ObjectKeyFromObject(item), item))
+		require.Equal(t, policysyncv1alpha1.ReasonSweepAborted, item.Status.Reason)
+		item.Labels[policysyncv1alpha1.LabelSyncUID] = item.Spec.SyncUID
+		require.NoError(t, api.Update(ctx, item))
+
+		restarted := &Reconciler{client: api, apiReader: api}
+		_, err = restarted.Reconcile(ctx, req)
+		require.NoError(t, err)
+		require.NoError(t, api.Get(ctx, req.NamespacedName, parent))
+		require.Equal(t, policysyncv1alpha1.SyncPhaseFailed, parent.Status.Phase)
+		assert.Equal(t, policysyncv1alpha1.SyncSummary{Scanned: 1, Unresolved: 1}, parent.Status.Summary)
+	})
+
 	t.Run("orphan propagation removes ownership before retirement", func(t *testing.T) {
 		parent, item := createUnlabeledRequest(t, "orphan")
 		require.NoError(t, api.Delete(ctx, parent, client.PropagationPolicy(metav1.DeletePropagationOrphan)))
@@ -414,7 +480,9 @@ func TestPolicySyncAPIServer(t *testing.T) {
 		key := client.ObjectKeyFromObject(parent)
 		require.NoError(t, api.Get(ctx, key, parent))
 		require.Contains(t, parent.Finalizers, metav1.FinalizerOrphanDependents)
-		item.OwnerReferences = nil
+		item.OwnerReferences = []metav1.OwnerReference{{
+			APIVersion: "v1", Kind: "ConfigMap", Name: "other", UID: "other-uid",
+		}}
 		require.NoError(t, api.Update(ctx, item))
 		controllerutil.RemoveFinalizer(parent, metav1.FinalizerOrphanDependents)
 		require.NoError(t, api.Update(ctx, parent))

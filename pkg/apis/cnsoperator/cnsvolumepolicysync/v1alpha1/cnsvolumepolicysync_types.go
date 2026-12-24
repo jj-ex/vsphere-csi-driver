@@ -86,7 +86,7 @@ const (
 	ReasonInvalidSpec = "InvalidSpec"
 	// ReasonScanFailed is the reason of Ready=False on a Failed sweep whose scan kept failing.
 	ReasonScanFailed = "ScanFailed"
-	// ReasonItemsMissing is the reason of Ready=False when items from a completed scan are missing.
+	// ReasonItemsMissing records a mismatch with the completed scan, including during retirement.
 	ReasonItemsMissing = "ItemsMissing"
 )
 
@@ -280,11 +280,18 @@ type CnsVolumePolicySync struct {
 	Status CnsVolumePolicySyncStatus `json:"status,omitempty"`
 }
 
+// IsAborting reports whether a sweep must finish retiring items before it can fail.
+func (s *CnsVolumePolicySync) IsAborting() bool {
+	ready := meta.FindStatusCondition(s.Status.Conditions, ConditionReady)
+	return !s.Status.Phase.IsTerminal() && ready != nil && ready.Status == metav1.ConditionFalse &&
+		ready.Reason == ReasonItemsMissing
+}
+
 // AllowsModification reports whether a live sweep is accepting work. Callers
 // must separately verify that its UID matches the request.
 func (s *CnsVolumePolicySync) AllowsModification() bool {
 	return s.DeletionTimestamp.IsZero() && !s.Spec.DryRun && s.Status.Phase == SyncPhaseModifying &&
-		meta.IsStatusConditionTrue(s.Status.Conditions, ConditionScanComplete)
+		meta.IsStatusConditionTrue(s.Status.Conditions, ConditionScanComplete) && !s.IsAborting()
 }
 
 // CnsVolumePolicySyncList contains a list of CnsVolumePolicySync.

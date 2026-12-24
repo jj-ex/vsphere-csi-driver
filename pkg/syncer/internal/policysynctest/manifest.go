@@ -21,6 +21,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -37,8 +38,10 @@ func ServerManifest(t *testing.T, cfg *rest.Config, root string) string {
 	require.NoError(t, err)
 	v, err := d.ServerVersionWithContext(t.Context())
 	require.NoError(t, err)
-	t.Logf("Testing Supervisor %s.%s manifests with %s", v.Major, v.Minor, v.GitVersion)
-	return filepath.Join(root, "manifests", "supervisorcluster", v.Major+"."+v.Minor, "cns-csi.yaml")
+	// Kubernetes builds between releases can report a minor version such as "34+".
+	minor := strings.TrimSuffix(v.Minor, "+")
+	t.Logf("Testing Supervisor %s.%s manifests with %s", v.Major, minor, v.GitVersion)
+	return filepath.Join(root, "manifests", "supervisorcluster", v.Major+"."+minor, "cns-csi.yaml")
 }
 
 var separator = regexp.MustCompile(`(?m)^---\s*$`)

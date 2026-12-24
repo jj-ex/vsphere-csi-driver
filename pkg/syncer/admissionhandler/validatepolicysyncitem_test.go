@@ -347,6 +347,11 @@ func TestPolicySyncRejectsInvalidAuthority(t *testing.T) {
 		"terminal":                  func(s *policy.CnsVolumePolicySync) { s.Status.Phase = policy.SyncPhaseCompleted },
 		"incomplete":                func(s *policy.CnsVolumePolicySync) { s.Status.Conditions = nil },
 		"scanning":                  func(s *policy.CnsVolumePolicySync) { s.Status.Phase = policy.SyncPhaseScanning },
+		"retiring after inventory mismatch": func(s *policy.CnsVolumePolicySync) {
+			s.Status.Conditions = append(s.Status.Conditions, metav1.Condition{
+				Type: policy.ConditionReady, Status: metav1.ConditionFalse, Reason: policy.ReasonItemsMissing,
+			})
+		},
 		"scan false": func(s *policy.CnsVolumePolicySync) {
 			s.Status.Conditions[0].Status = metav1.ConditionFalse
 		},

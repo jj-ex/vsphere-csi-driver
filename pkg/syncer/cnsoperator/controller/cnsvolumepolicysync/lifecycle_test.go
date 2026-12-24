@@ -110,11 +110,18 @@ func TestListItemsForSyncPagesAndOrphans(t *testing.T) {
 	now := metav1.Now()
 	sweep.DeletionTimestamp = &now
 	h.reconciler.apiReader = reader
-	items, err = h.reconciler.listItemsForRetirement(t.Context(), sweep)
+	items, err = h.reconciler.listItemsBySyncUID(t.Context(), sweep)
 	require.NoError(t, err)
 	require.Len(t, items, 2)
 	assert.Equal(t, orphan.Name, items[1].Name)
 	assert.False(t, itemBelongsToSweep(orphan, sweep))
+	orphan.OwnerReferences = []metav1.OwnerReference{{Kind: "ConfigMap", Name: "other", UID: "other"}}
+	assert.True(t, orphanForRetirement(orphan, sweep))
+	orphan.OwnerReferences[0].Controller = new(true)
+	assert.False(t, orphanForRetirement(orphan, sweep))
+	orphan.OwnerReferences[0].Controller = nil
+	orphan.OwnerReferences[0].Kind = "CnsVolumePolicySync"
+	assert.False(t, orphanForRetirement(orphan, sweep))
 }
 
 func TestMissingItemsRetiresUnlabeledRequests(t *testing.T) {
@@ -413,4 +420,159 @@ func TestSweepWatchPredicate(t *testing.T) {
 	deleting.DeletionTimestamp = &now
 	assert.True(t, filter.Update(event.UpdateEvent{ObjectOld: old, ObjectNew: deleting}))
 	assert.False(t, filter.Update(event.UpdateEvent{ObjectOld: deleting, ObjectNew: deleting.DeepCopy()}))
+}
+
+func TestInterruptedScanCountsUnlabeledItemAfterPVCDeletion(t *testing.T) {
+	sweep := &policysyncv1alpha1.CnsVolumePolicySync{
+		ObjectMeta: metav1.ObjectMeta{Name: "resume", UID: "uid",
+			Finalizers: []string{cnsoperatortypes.CNSVolumePolicySyncFinalizer}},
+		Spec:   policysyncv1alpha1.CnsVolumePolicySyncSpec{AllVolumes: true},
+		Status: policysyncv1alpha1.CnsVolumePolicySyncStatus{Phase: policysyncv1alpha1.SyncPhaseScanning},
+	}
+	item := retirementItem(sweep, "earlier", policysyncv1alpha1.VolumeSyncStatePlanned)
+	delete(item.Labels, policysyncv1alpha1.LabelSyncUID)
+	h := newTestHarness(t, nil, []client.Object{sweep, item}, nil)
+	_, err := h.reconcile(sweep.Name)
+	require.NoError(t, err)
+	status := h.getSync(sweep.Name).Status
+	require.Equal(t, policysyncv1alpha1.SyncPhaseFailed, status.Phase)
+	assert.Equal(t, policysyncv1alpha1.SyncSummary{Scanned: 1, Skipped: 1}, status.Summary)
+	require.NoError(t, h.ctrlClient.Get(t.Context(), client.ObjectKeyFromObject(item), item))
+	assert.Equal(t, policysyncv1alpha1.ReasonSweepAborted, item.Status.Reason)
+}
+
+func TestExcessItemsFailSweepAndReleaseQueue(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		labeled int
+		dryRun  bool
+	}{
+		{"tracking label missing from both items", 0, false},
+		{"tracking count hides extra item", 1, false},
+		{"extra labeled dry-run plan", 2, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sweep := &policysyncv1alpha1.CnsVolumePolicySync{
+				ObjectMeta: metav1.ObjectMeta{Name: "sweep", UID: "uid",
+					Finalizers: []string{cnsoperatortypes.CNSVolumePolicySyncFinalizer}},
+				Spec: policysyncv1alpha1.CnsVolumePolicySyncSpec{AllVolumes: true, DryRun: tc.dryRun},
+				Status: policysyncv1alpha1.CnsVolumePolicySyncStatus{
+					Phase:   policysyncv1alpha1.SyncPhaseModifying,
+					Summary: policysyncv1alpha1.SyncSummary{Scanned: 2, InSync: 1},
+					Conditions: []metav1.Condition{{
+						Type: policysyncv1alpha1.ConditionScanComplete, Status: metav1.ConditionTrue,
+					}},
+				},
+			}
+			if tc.dryRun {
+				sweep.Status.Phase = policysyncv1alpha1.SyncPhaseScanning
+			}
+			plan := retirementItem(sweep, "plan", policysyncv1alpha1.VolumeSyncStatePlanned)
+			extra := retirementItem(sweep, "copy", policysyncv1alpha1.VolumeSyncStatePlanned)
+			if tc.labeled < 2 {
+				delete(extra.Labels, policysyncv1alpha1.LabelSyncUID)
+			}
+			if tc.labeled == 0 {
+				delete(plan.Labels, policysyncv1alpha1.LabelSyncUID)
+			}
+			next := &policysyncv1alpha1.CnsVolumePolicySync{
+				ObjectMeta: metav1.ObjectMeta{Name: "next", UID: "next-uid"},
+			}
+			h := newTestHarness(t, nil, []client.Object{sweep, plan, extra, next}, nil)
+			_, err := h.reconcile(sweep.Name)
+			require.NoError(t, err)
+			status := h.getSync(sweep.Name).Status
+			require.Equal(t, policysyncv1alpha1.SyncPhaseFailed, status.Phase)
+			require.NotNil(t, status.CompletionTime)
+			ready := meta.FindStatusCondition(status.Conditions, policysyncv1alpha1.ConditionReady)
+			require.NotNil(t, ready)
+			assert.Equal(t, policysyncv1alpha1.ReasonItemsMissing, ready.Reason)
+			assert.Contains(t, ready.Message, "2 by sweep UID")
+			assert.Equal(t, policysyncv1alpha1.SyncSummary{Scanned: 2, InSync: 1, Unresolved: 1}, status.Summary)
+			for _, item := range []*policysyncv1alpha1.CnsVolumePolicySyncItem{plan, extra} {
+				require.NoError(t, h.ctrlClient.Get(t.Context(), client.ObjectKeyFromObject(item), item))
+				if tc.dryRun {
+					assert.Equal(t, policysyncv1alpha1.VolumeSyncStatePlanned, item.Status.State)
+				} else {
+					assert.Equal(t, policysyncv1alpha1.ReasonSweepAborted, item.Status.Reason)
+				}
+			}
+			blocker, err := h.reconciler.findBlockingSweep(t.Context(), next)
+			require.NoError(t, err)
+			assert.Empty(t, blocker)
+			require.Len(t, h.eventCh, 1)
+			assert.Equal(t, next.Name, (<-h.eventCh).Object.GetName())
+		})
+	}
+}
+
+func TestResumeRetirementFromOlderController(t *testing.T) {
+	sweep := &policysyncv1alpha1.CnsVolumePolicySync{
+		ObjectMeta: metav1.ObjectMeta{Name: "sweep", UID: "uid",
+			Finalizers: []string{cnsoperatortypes.CNSVolumePolicySyncFinalizer}},
+		Spec: policysyncv1alpha1.CnsVolumePolicySyncSpec{AllVolumes: true},
+		Status: policysyncv1alpha1.CnsVolumePolicySyncStatus{
+			Phase:      policysyncv1alpha1.SyncPhaseModifying,
+			Summary:    policysyncv1alpha1.SyncSummary{Scanned: 2},
+			Conditions: []metav1.Condition{{Type: policysyncv1alpha1.ConditionScanComplete, Status: metav1.ConditionTrue}},
+		},
+	}
+	retired := retirementItem(sweep, "retired", policysyncv1alpha1.VolumeSyncStateSkipped)
+	retired.Status.Reason = policysyncv1alpha1.ReasonSweepAborted
+	active := retirementItem(sweep, "active", policysyncv1alpha1.VolumeSyncStateInProgress)
+	active.Spec.PVCUID = "other"
+	h := newTestHarness(t, nil, []client.Object{sweep, retired, active}, nil)
+	_, err := h.reconcile(sweep.Name)
+	require.NoError(t, err)
+	require.Equal(t, policysyncv1alpha1.SyncPhaseFailed, h.getSync(sweep.Name).Status.Phase)
+	require.NoError(t, h.ctrlClient.Get(t.Context(), client.ObjectKeyFromObject(active), active))
+	assert.Equal(t, policysyncv1alpha1.ReasonSweepAborted, active.Status.Reason)
+	assert.Equal(t, policysyncv1alpha1.VolumeSyncStateUnresolved, active.Status.State)
+}
+
+func TestConcurrentItemDeletionDuringRetirement(t *testing.T) {
+	now := metav1.Now()
+	sweep := &policysyncv1alpha1.CnsVolumePolicySync{
+		ObjectMeta: metav1.ObjectMeta{Name: "sweep", UID: "uid", DeletionTimestamp: &now,
+			Finalizers: []string{cnsoperatortypes.CNSVolumePolicySyncFinalizer}},
+	}
+	item := retirementItem(sweep, "gone", policysyncv1alpha1.VolumeSyncStateInProgress)
+	h := newTestHarness(t, nil, []client.Object{sweep, item}, nil)
+	h.reconciler.client = interceptor.NewClient(h.ctrlClient, interceptor.Funcs{
+		Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+			if obj.GetName() == item.Name {
+				require.NoError(t, c.Delete(ctx, obj))
+			}
+			return c.Update(ctx, obj, opts...)
+		},
+	})
+	_, err := h.reconcile(sweep.Name)
+	require.NoError(t, err)
+	assert.True(t, apierrors.IsNotFound(h.ctrlClient.Get(t.Context(), client.ObjectKeyFromObject(item), item)))
+	assert.True(t, apierrors.IsNotFound(h.ctrlClient.Get(t.Context(), client.ObjectKeyFromObject(sweep), sweep)))
+}
+
+func TestCleanupFinalizerLossStopsModificationAndTriggersRepair(t *testing.T) {
+	sweep := &policysyncv1alpha1.CnsVolumePolicySync{
+		ObjectMeta: metav1.ObjectMeta{Name: "sweep", UID: "uid",
+			Finalizers: []string{cnsoperatortypes.CNSVolumePolicySyncFinalizer}},
+		Spec: policysyncv1alpha1.CnsVolumePolicySyncSpec{AllVolumes: true},
+		Status: policysyncv1alpha1.CnsVolumePolicySyncStatus{
+			Phase:      policysyncv1alpha1.SyncPhaseModifying,
+			Conditions: []metav1.Condition{{Type: policysyncv1alpha1.ConditionScanComplete, Status: metav1.ConditionTrue}},
+		},
+	}
+	live := sweep.DeepCopy()
+	live.Finalizers = []string{"example.com/other"}
+	h := newTestHarness(t, nil, []client.Object{live}, nil)
+	require.True(t, sweepWatchPredicate().Update(event.UpdateEvent{ObjectOld: sweep, ObjectNew: live}))
+	require.ErrorIs(t, h.reconciler.checkSweepActive(t.Context(), sweep), errSweepStopped)
+	result, err := h.reconcile(sweep.Name)
+	require.NoError(t, err)
+	require.Positive(t, result.RequeueAfter)
+	require.NoError(t, h.reconciler.checkSweepActive(t.Context(), sweep))
+	repaired := h.getSync(sweep.Name)
+	assert.Contains(t, repaired.Finalizers, cnsoperatortypes.CNSVolumePolicySyncFinalizer)
+	assert.Contains(t, repaired.Finalizers, "example.com/other")
+	assert.False(t, sweepWatchPredicate().Update(event.UpdateEvent{ObjectOld: live, ObjectNew: repaired}))
 }

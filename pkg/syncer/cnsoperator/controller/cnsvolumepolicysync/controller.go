@@ -281,14 +281,16 @@ func (r *Reconciler) now() time.Time {
 	return time.Now()
 }
 
-// Allow deletion to trigger reconciliation even when the object's generation
-// did not change. In particular, background deletion can leave the items intact.
+// Deletion and loss of the cleanup finalizer both need reconciliation
+// even when the object's generation did not change.
 func sweepWatchPredicate() predicate.Predicate {
 	return predicate.Funcs{
 		UpdateFunc: func(e event.UpdateEvent) bool {
 			return e.ObjectOld != nil && e.ObjectNew != nil &&
 				(e.ObjectOld.GetGeneration() != e.ObjectNew.GetGeneration() ||
-					(e.ObjectOld.GetDeletionTimestamp().IsZero() && !e.ObjectNew.GetDeletionTimestamp().IsZero()))
+					(e.ObjectOld.GetDeletionTimestamp().IsZero() && !e.ObjectNew.GetDeletionTimestamp().IsZero()) ||
+					(controllerutil.ContainsFinalizer(e.ObjectOld, cnsoperatortypes.CNSVolumePolicySyncFinalizer) &&
+						!controllerutil.ContainsFinalizer(e.ObjectNew, cnsoperatortypes.CNSVolumePolicySyncFinalizer)))
 		},
 	}
 }
@@ -364,8 +366,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 		if err := r.client.Update(ctx, updated); err != nil {
 			return reconcile.Result{}, err
 		}
-		// Requeue immediately because GenerationChangedPredicate suppresses the metadata-only
-		// finalizer update event.
+		// The watch predicate ignores metadata-only finalizer additions.
 		return reconcile.Result{RequeueAfter: time.Millisecond}, nil
 	}
 
@@ -373,6 +374,11 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 	if syncCR.Status.Phase.IsTerminal() {
 		r.cleanupSyncMemory(syncCR.UID)
 		return r.handleTTL(ctx, syncCR)
+	}
+
+	// Once retirement starts, a restored tracking label must never resume work.
+	if syncCR.IsAborting() {
+		return r.finishInventoryAbort(ctx, syncCR)
 	}
 
 	// 4. Defensive spec check (normally enforced by CRD CEL).
@@ -412,21 +418,23 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 
 	// Track from the cache. A full count can still hide a recent start, so
 	// always count slots from a live snapshot before starting more work.
-	items, err := listNonDeletingItemsForSync(ctx, r.client, syncCR, 0)
+	items, err := listItemsForSync(ctx, r.client, syncCR, 0)
 	if err != nil {
 		return reconcile.Result{}, err
 	}
-	expected := expectedItemCount(syncCR)
-	live := len(items) < expected || (!syncCR.Spec.DryRun && canStartItems(syncCR, items))
+	items = nonDeletingItems(items)
+	cacheLagged := len(items) != expectedItemCount(syncCR)
+	live := cacheLagged || syncCR.Spec.DryRun || canStartItems(syncCR, items) || hasAbortedItem(items)
+	var mismatch string
 	if live {
-		items, err = listNonDeletingItemsForSync(ctx, r.apiReader, syncCR, itemListPageSize)
+		items, mismatch, err = r.liveInventory(ctx, syncCR)
 		if err != nil {
 			return reconcile.Result{}, err
 		}
-		if len(items) < expected {
-			return r.failSweepForMissingItems(ctx, syncCR, len(items), expected)
+		if mismatch != "" {
+			return r.beginInventoryAbort(ctx, syncCR, mismatch)
 		}
-		if syncCR.Spec.DryRun {
+		if syncCR.Spec.DryRun && cacheLagged {
 			return reconcile.Result{RequeueAfter: cacheLagCompletionRequeue}, nil
 		}
 	}
@@ -443,12 +451,12 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 		}
 		// A PVC may have finished during cached tracking and freed a slot.
 		if !live && canStartItems(syncCR, items) {
-			current, listErr := listNonDeletingItemsForSync(ctx, r.apiReader, syncCR, itemListPageSize)
+			current, mismatch, listErr := r.liveInventory(ctx, syncCR)
 			if listErr != nil {
 				return reconcile.Result{}, listErr
 			}
-			if len(current) < expected {
-				return r.failSweepForMissingItems(ctx, syncCR, len(current), expected)
+			if mismatch != "" {
+				return r.beginInventoryAbort(ctx, syncCR, mismatch)
 			}
 			items = current
 			live = true
@@ -469,13 +477,13 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 	}
 	// Item deletions during tracking do not change the parent's resource version.
 	// Confirm the final inventory before committing a terminal summary.
-	if !syncCR.Spec.DryRun && len(items) > 0 && allItemsTerminal(items) {
-		items, err = listNonDeletingItemsForSync(ctx, r.apiReader, syncCR, itemListPageSize)
+	if !syncCR.Spec.DryRun && allItemsTerminal(items) {
+		items, mismatch, err = r.liveInventory(ctx, syncCR)
 		if err != nil {
 			return reconcile.Result{}, err
 		}
-		if len(items) < expected {
-			return r.failSweepForMissingItems(ctx, syncCR, len(items), expected)
+		if mismatch != "" {
+			return r.beginInventoryAbort(ctx, syncCR, mismatch)
 		}
 		if !allItemsTerminal(items) {
 			return reconcile.Result{RequeueAfter: time.Millisecond}, nil
@@ -676,32 +684,47 @@ func (r *Reconciler) handleScanError(
 	return reconcile.Result{RequeueAfter: backoff}, nil
 }
 
-// failSweepForMissingItems closes the remaining items before the sweep becomes terminal.
-// A missing item may have a modification in flight, so we cannot safely reuse its slot.
-func (r *Reconciler) failSweepForMissingItems(
-	ctx context.Context,
-	syncCR *policysyncv1alpha1.CnsVolumePolicySync,
-	tracked, expected int,
+// Persist the decision before changing any item. Keep the active phase so
+// the singleton queue stays blocked until retirement has been verified.
+func (r *Reconciler) beginInventoryAbort(ctx context.Context,
+	syncCR *policysyncv1alpha1.CnsVolumePolicySync, message string,
 ) (reconcile.Result, error) {
-	// The label count triggered the abort. Only the verified UID inventory can
-	// distinguish lost items from surviving items with a missing or stale label.
-	items, err := r.retireSweepItems(ctx, syncCR, "sweep stopped because items from the completed scan are missing")
+	updated := syncCR.DeepCopy()
+	meta.SetStatusCondition(&updated.Status.Conditions, metav1.Condition{
+		Type:               policysyncv1alpha1.ConditionReady,
+		Status:             metav1.ConditionFalse,
+		ObservedGeneration: updated.Generation,
+		LastTransitionTime: metav1.NewTime(r.now()),
+		Reason:             policysyncv1alpha1.ReasonItemsMissing,
+		Message:            message,
+	})
+	if err := r.client.Status().Update(ctx, updated); err != nil {
+		return reconcile.Result{}, err
+	}
+	return r.finishInventoryAbort(ctx, updated)
+}
+
+func (r *Reconciler) finishInventoryAbort(ctx context.Context, syncCR *policysyncv1alpha1.CnsVolumePolicySync,
+) (reconcile.Result, error) {
+	items, err := r.retireSweepItems(ctx, syncCR, "item inventory does not match the completed scan")
 	if err != nil {
 		return reconcile.Result{}, err
 	}
-	if len(items) > expected {
-		return reconcile.Result{}, fmt.Errorf("sweep %q has %d items after retirement, expected at most %d",
-			syncCR.Name, len(items), expected)
-	}
-
+	items = nonDeletingItems(items)
+	expected := expectedItemCount(syncCR)
 	status := &syncCR.Status
+	ready := meta.FindStatusCondition(status.Conditions, policysyncv1alpha1.ConditionReady)
+	message := fmt.Sprintf("%s and %d by sweep UID after retirement", ready.Message, len(items))
+	if len(items) > expected {
+		// Without a record of the original PVC set, we cannot tell which
+		// outcomes belong to the scan. Preserve its totals and avoid guessing.
+		message += ". Excess items make the scanned outcomes uncertain"
+		items = nil
+	}
 	status.Summary, status.GuestClusters, status.GuestClustersTruncated, _ =
 		computeSummaryAndGuestClusters(status.Summary, items, syncCR.Spec.DryRun)
-	// Lost items have no reliable outcome or guest identity. Count them only in the overall summary.
 	status.Summary.Unresolved += int32(expected - len(items))
-	return r.failSweep(ctx, syncCR, policysyncv1alpha1.ReasonItemsMissing,
-		fmt.Sprintf("expected %d items from the completed scan, found %d by label and %d by sweep UID after retirement",
-			expected, tracked, len(items)))
+	return r.failSweep(ctx, syncCR, policysyncv1alpha1.ReasonItemsMissing, message)
 }
 
 func (r *Reconciler) failSweep(
@@ -835,7 +858,7 @@ func extractPVC(obj interface{}) *corev1.PersistentVolumeClaim {
 func (r *Reconciler) retireSweepItems(
 	ctx context.Context, syncCR *policysyncv1alpha1.CnsVolumePolicySync, message string,
 ) ([]policysyncv1alpha1.CnsVolumePolicySyncItem, error) {
-	items, err := r.listItemsForRetirement(ctx, syncCR)
+	items, err := r.listItemsBySyncUID(ctx, syncCR)
 	if err != nil {
 		return nil, err
 	}
@@ -844,17 +867,28 @@ func (r *Reconciler) retireSweepItems(
 		// item without releasing the finalizer while a guest can still act.
 		return nil, err
 	}
-	items, err = r.listItemsForRetirement(ctx, syncCR)
+	items, err = r.listItemsBySyncUID(ctx, syncCR)
 	if err != nil {
 		return nil, err
 	}
 	for i := range items {
-		if !items[i].Status.State.IsFinal(syncCR.Spec.DryRun) {
+		if needsRetirement(syncCR, &items[i]) {
 			return nil, fmt.Errorf("sweep %q still has nonfinal item %s/%s", syncCR.Name,
 				items[i].Namespace, items[i].Name)
 		}
 	}
 	return items, nil
+}
+
+// An item pending deletion counts as missing, but may still hold an active
+// request. Leave deleting plans alone unless finalizing the sweep itself.
+func needsRetirement(syncCR *policysyncv1alpha1.CnsVolumePolicySync,
+	item *policysyncv1alpha1.CnsVolumePolicySyncItem,
+) bool {
+	if syncCR.DeletionTimestamp.IsZero() && !item.DeletionTimestamp.IsZero() {
+		return item.Status.State.HoldsSlot()
+	}
+	return !item.Status.State.IsFinal(syncCR.Spec.DryRun)
 }
 
 // retireItems withdraws authorization while preserving outcomes and dry-run plans.
@@ -867,15 +901,16 @@ func (r *Reconciler) retireItems(ctx context.Context, syncCR *policysyncv1alpha1
 			return ctx.Err()
 		}
 		item := &items[i]
-		if item.Status.State.IsFinal(syncCR.Spec.DryRun) {
+		if !needsRetirement(syncCR, item) {
 			continue
 		}
 		state := policysyncv1alpha1.VolumeSyncStateSkipped
 		if item.Status.State.HoldsSlot() {
 			state = policysyncv1alpha1.VolumeSyncStateUnresolved
 		}
+		// GC can win the update race. The second live list verifies any survivors.
 		if err := r.transitionItem(ctx, syncCR, item, nil, state, policysyncv1alpha1.ReasonSweepAborted,
-			message, nil); err != nil {
+			message, nil); err != nil && !apierrors.IsNotFound(err) {
 			failures = append(failures, err)
 		}
 	}
