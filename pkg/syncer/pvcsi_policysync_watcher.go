@@ -57,6 +57,7 @@ const (
 	guestPolicySyncWorkers  = 5
 	guestPolicySyncPVIndex  = "policySyncSupervisorPVC"
 	guestPolicySyncDeadline = 30 * time.Second
+	guestPVCPatchOperation  = "patch guest PVC"
 )
 
 type guestItemKey struct {
@@ -424,13 +425,15 @@ func recordGuestPolicySyncRetry(err error) {
 	}
 	category := "other"
 	switch {
+	case stage == guestPVCPatchOperation && guestResourceQuotaName(err) != "":
+		category = "quota"
 	case apierrors.IsForbidden(err), apierrors.IsUnauthorized(err):
 		category = "access"
 	case apierrors.IsConflict(err):
 		category = "conflict"
 	case apierrors.IsTooManyRequests(err):
 		category = "throttled"
-	case apierrors.IsTimeout(err), errors.Is(err, context.DeadlineExceeded):
+	case apierrors.IsTimeout(err), apierrors.IsServerTimeout(err), errors.Is(err, context.DeadlineExceeded):
 		category = "timeout"
 	case apierrors.IsInvalid(err), apierrors.IsBadRequest(err):
 		category = "invalid"

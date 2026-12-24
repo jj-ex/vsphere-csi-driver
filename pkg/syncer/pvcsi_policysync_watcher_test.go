@@ -33,6 +33,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	prom "github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -52,6 +53,7 @@ import (
 	apis "sigs.k8s.io/vsphere-csi-driver/v3/pkg/apis/cnsoperator"
 	policy "sigs.k8s.io/vsphere-csi-driver/v3/pkg/apis/cnsoperator/cnsvolumepolicysync/v1alpha1"
 	cnsconfig "sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/config"
+	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/prometheus"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/runtimeconfig"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/csi/service/common"
 	k8s "sigs.k8s.io/vsphere-csi-driver/v3/pkg/kubernetes"
@@ -205,6 +207,31 @@ func TestGuestPolicySyncDiscovery(t *testing.T) {
 		served, err := guestPolicySyncVACServed(t.Context(), guest)
 		require.Equal(t, tc.fail, err != nil)
 		require.Equal(t, tc.served, served)
+	}
+}
+
+func TestGuestPolicySyncRetryMetrics(t *testing.T) {
+	resource := corev1.Resource("persistentvolumeclaims")
+	for _, tc := range []struct {
+		err      error
+		category string
+	}{
+		{apierrors.NewServerTimeout(resource, "patch", 1), "timeout"},
+		{apierrors.NewTimeoutError("timeout", 0), "timeout"},
+		{apierrors.NewForbidden(resource, "claim", errors.New("exceeded quota: class-limit, requested: 1")), "quota"},
+		{apierrors.NewForbidden(resource, "claim", errors.New("access denied")), "access"},
+	} {
+		const operation = "patch guest PVC"
+		registry := prom.NewRegistry()
+		registry.MustRegister(prometheus.GuestPolicySyncRetries.WithLabelValues(operation, tc.category))
+		value := func() float64 {
+			metrics, err := registry.Gather()
+			require.NoError(t, err)
+			return metrics[0].Metric[0].Counter.GetValue()
+		}
+		before := value()
+		recordGuestPolicySyncRetry(guestStep(operation, tc.err))
+		require.Equal(t, before+1, value(), tc.err.Error())
 	}
 }
 

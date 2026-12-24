@@ -177,7 +177,7 @@ func (w *guestPolicySyncWatcher) listGuestVACs(ctx context.Context,
 		}
 		for i := range page.Items {
 			vac := &page.Items[i]
-			target := guestSupervisorVAC(vac)
+			target := guestTargetMapping(vac)
 			match, ok := matches[target]
 			if !ok {
 				continue
@@ -195,8 +195,17 @@ func (w *guestPolicySyncWatcher) listGuestVACs(ctx context.Context,
 	}
 }
 
+func guestTargetMapping(vac *storagev1.VolumeAttributesClass) string {
+	if vac.DeletionTimestamp != nil {
+		return ""
+	}
+	return guestSupervisorVAC(vac)
+}
+
+// VAC protection can keep a source class terminating until its PVCs move off it.
+// Its mapping still identifies the previous policy.
 func guestSupervisorVAC(vac *storagev1.VolumeAttributesClass) string {
-	if vac.UID == "" || vac.DeletionTimestamp != nil || vac.DriverName != common.VSphereCSIDriverName {
+	if vac.UID == "" || vac.DriverName != common.VSphereCSIDriverName {
 		return ""
 	}
 	var target string

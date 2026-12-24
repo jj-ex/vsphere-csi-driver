@@ -431,6 +431,7 @@ func TestGuestPolicySyncLateFailure(t *testing.T) {
 		{"within skew", quota, policy.ReasonQuotaExceeded, -guestQuotaClockSkew},
 		{"outside skew", quota, policy.ReasonInfeasible, -guestQuotaClockSkew - time.Second},
 		{"old condition", quota, policy.ReasonInfeasible, -time.Hour},
+		{"missing timestamp", quota, policy.ReasonInfeasible, 0},
 		{"RBAC", "storage quota webhook denied VAC change for volume X: user cannot patch", policy.ReasonInfeasible, 0},
 		{"unrelated", `admission webhook "other" denied the request: insufficient storage quota`, policy.ReasonInfeasible, 0},
 		{"unassigned policy", strings.ReplaceAll(quota, "Insufficient storage quota", "absent"), policy.ReasonInfeasible, 0},
@@ -448,6 +449,9 @@ func TestGuestPolicySyncLateFailure(t *testing.T) {
 				Type:   corev1.PersistentVolumeClaimVolumeModifyVolumeError,
 				Status: corev1.ConditionTrue, Message: tc.msg,
 				LastTransitionTime: metav1.NewTime(item.Status.GuestRequestedTime.Add(tc.age))}}
+			if tc.name == "missing timestamp" {
+				pvc.Status.Conditions[0].LastTransitionTime = metav1.Time{}
+			}
 			f.updatePVC(t, pvc)
 			require.NoError(t, f.w.reconcile(t.Context(), f.key))
 			require.Equal(t, policy.GuestSyncPhaseApplied, f.live(t).Status.Guest.Phase)
@@ -457,6 +461,16 @@ func TestGuestPolicySyncLateFailure(t *testing.T) {
 			result := f.live(t).Status.Guest
 			assert.Equal(t, policy.GuestSyncPhaseFailed, result.Phase)
 			assert.Equal(t, tc.want, string(result.Reason))
+			switch {
+			case tc.name == "missing timestamp":
+				assert.Contains(t, result.Message, "ModifyVolumeError has no timestamp")
+				assert.NotContains(t, result.Message, tc.msg)
+			case tc.age < -guestQuotaClockSkew:
+				assert.Contains(t, result.Message, "ModifyVolumeError predates")
+				assert.NotContains(t, result.Message, tc.msg)
+			default:
+				assert.Equal(t, tc.msg, result.Message)
+			}
 			assert.Equal(t, 1, countPolicySyncPVCPatches(f.guest.Actions()))
 		})
 	}
@@ -837,6 +851,47 @@ func TestGuestPolicySyncBindingGuards(t *testing.T) {
 	}
 }
 
+func TestGuestPolicySyncTerminatingVAC(t *testing.T) {
+	for _, tc := range []struct {
+		name, vac, reason string
+		finalRead         bool
+	}{
+		{"move off protected source", policySyncTestOldVAC, "", false},
+		{"target terminating at selection", policySyncTestGuestVAC, policy.ReasonNoVACInGuest, false},
+		{"target terminating at final read", policySyncTestGuestVAC, policy.ReasonStaleRequest, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newGuestPolicySyncFixture(t)
+			vacs := f.guest.StorageV1().VolumeAttributesClasses()
+			vac, err := vacs.Get(t.Context(), tc.vac, metav1.GetOptions{})
+			require.NoError(t, err)
+			vac.Finalizers = []string{"kubernetes.io/vac-protection"}
+			vac.DeletionTimestamp = ptr.To(metav1.Now())
+			if tc.finalRead {
+				f.guest.PrependReactor("get", "volumeattributesclasses", func(a clienttesting.Action) (
+					bool, runtime.Object, error) {
+					if a.(clienttesting.GetAction).GetName() == tc.vac {
+						return true, vac, nil
+					}
+					return false, nil, nil
+				})
+			} else {
+				_, err = vacs.Update(t.Context(), vac, metav1.UpdateOptions{})
+				require.NoError(t, err)
+			}
+			require.NoError(t, f.w.reconcile(t.Context(), f.key))
+			g := f.live(t).Status.Guest
+			if tc.reason == "" {
+				require.Equal(t, policy.GuestSyncPhaseApplied, g.Phase)
+				require.Equal(t, policySyncTestGuestVAC, ptr.Deref(f.guestPVC(t).Spec.VolumeAttributesClassName, ""))
+			} else {
+				require.Equal(t, tc.reason, string(g.Reason))
+				require.Zero(t, countPolicySyncPVCPatches(f.guest.Actions()))
+			}
+		})
+	}
+}
+
 func TestGuestPolicySyncMissingSource(t *testing.T) {
 	for _, sc := range []*string{nil, ptr.To("")} {
 		f := newGuestPolicySyncFixture(t)
@@ -999,6 +1054,38 @@ func TestGuestPolicySyncAppliedIdentity(t *testing.T) {
 	}
 }
 
+func TestGuestPolicySyncGuestQuota(t *testing.T) {
+	f := newGuestPolicySyncFixture(t)
+	events := record.NewFakeRecorder(3)
+	f.w.recorder = events
+	denial := "user cannot patch persistentvolumeclaims"
+	f.guest.PrependReactor("patch", "persistentvolumeclaims", func(a clienttesting.Action) (bool, runtime.Object, error) {
+		if denial == "" {
+			return false, nil, nil
+		}
+		return true, nil, apierrors.NewForbidden(a.GetResource().GroupResource(), f.pvc.Name, errors.New(denial))
+	})
+	require.True(t, apierrors.IsForbidden(f.w.reconcile(t.Context(), f.key)))
+	require.Empty(t, events.Events)
+	prepared := f.live(t).Status.Guest
+	require.Equal(t, policy.GuestSyncPhasePrepared, prepared.Phase)
+
+	denial = "exceeded quota: class-limit, requested: persistentvolumeclaims=1, used: 0, limited: 0"
+	require.True(t, apierrors.IsForbidden(f.w.reconcile(t.Context(), f.key)))
+	require.Equal(t, prepared, f.live(t).Status.Guest)
+	require.Len(t, events.Events, 1)
+	event := <-events.Events
+	require.Contains(t, event, "Warning PolicySyncGuestQuotaExceeded")
+	require.Contains(t, event, "class-limit")
+	require.Contains(t, event, policySyncTestGuestVAC)
+
+	denial = ""
+	require.NoError(t, f.w.reconcile(t.Context(), f.key))
+	require.Equal(t, policy.GuestSyncPhaseApplied, f.live(t).Status.Guest.Phase)
+	require.Len(t, events.Events, 1)
+	require.Contains(t, <-events.Events, "Normal PolicySyncApplied")
+}
+
 func TestGuestPolicySyncPolicyDenials(t *testing.T) {
 	const prefix = "ValidatingAdmissionPolicy 'guard' with binding 'tenant' denied request: "
 	for _, tc := range []struct {
@@ -1012,6 +1099,8 @@ func TestGuestPolicySyncPolicyDenials(t *testing.T) {
 		{413, metav1.StatusReasonRequestEntityTooLarge, prefix + "policy limit", true},
 		{422, metav1.StatusReasonInvalid, prefix + "failed to configure binding: waiting for parameters", false},
 		{422, metav1.StatusReasonInvalid, prefix + "expression 'x' resulted in error: unavailable", false},
+		{422, metav1.StatusReasonInvalid, prefix + "expression 'a &&\nb' resulted in error: no such key", false},
+		{422, metav1.StatusReasonInvalid, prefix + "failed expression: a &&\nb", true},
 		{403, metav1.StatusReasonForbidden, "user cannot patch persistentvolumeclaims", false},
 		{422, metav1.StatusReasonInvalid, "invalid patch", false},
 		{500, metav1.StatusReasonInternalError, prefix + "error", false},
@@ -1056,6 +1145,8 @@ func TestGuestPolicySyncAlreadyTargeted(t *testing.T) {
 				require.Equal(t, policy.ReasonGuestOptedOut, string(g.Reason))
 			case "old failure":
 				require.Equal(t, policy.ReasonInfeasible, string(g.Reason))
+				require.Contains(t, g.Message, "ModifyVolumeError predates")
+				require.NotContains(t, g.Message, "insufficient storage quota")
 			}
 			require.Zero(t, countPolicySyncPVCPatches(f.guest.Actions()))
 		})

@@ -168,7 +168,7 @@ func (w *guestPolicySyncWatcher) applyPrepared(ctx context.Context, key guestIte
 			return err
 		}
 	}
-	if failure := guestModifyFailure(item, pvc); failure != nil {
+	if failure := guestModifyFailure(ctx, item, pvc); failure != nil {
 		return failure
 	}
 	prepared.Phase = policy.GuestSyncPhaseApplied
@@ -297,7 +297,7 @@ func (w *guestPolicySyncWatcher) checkTarget(ctx context.Context, item *policy.C
 		return guestStep("read target VAC", err)
 	}
 	if apierrors.IsNotFound(err) || string(vac.UID) != prepared.TargetVACUID ||
-		guestSupervisorVAC(vac) != item.Spec.TargetVAC {
+		guestTargetMapping(vac) != item.Spec.TargetVAC {
 		return &guestRejection{policy.ReasonStaleRequest,
 			"guest target VAC identity or mapping changed. The PVC may already have been updated"}
 	}
@@ -338,7 +338,14 @@ func (w *guestPolicySyncWatcher) patchGuestVAC(ctx context.Context, item *policy
 		if guestWebhookDenied(err) {
 			return nil, &guestRejection{policy.ReasonGuestWebhookDenied, err.Error()}
 		}
-		return nil, guestStep("patch guest PVC", err)
+		// Guest ResourceQuota can free up during the sweep. Leave Prepared
+		// unchanged and let the event broadcaster aggregate repeated warnings.
+		if quota := guestResourceQuotaName(err); quota != "" && w.recorder != nil {
+			w.recorder.Eventf(pvc, corev1.EventTypeWarning, "PolicySyncGuestQuotaExceeded",
+				"ResourceQuota %q exceeded when requesting VolumeAttributesClass %q for sweep %q. Will retry.",
+				quota, g.TargetVAC, item.Spec.SyncName)
+		}
+		return nil, guestStep(guestPVCPatchOperation, err)
 	}
 	if updated.UID != pvc.UID || ptr.Deref(updated.Spec.VolumeAttributesClassName, "") != g.TargetVAC {
 		return nil, errors.New("guest PVC update did not retain the requested VAC")
@@ -350,10 +357,26 @@ func (w *guestPolicySyncWatcher) patchGuestVAC(ctx context.Context, item *policy
 	return updated, nil
 }
 
+// Kubernetes reports ResourceQuota exhaustion as Forbidden with the quota
+// name in the message. Keep RBAC failures and Supervisor storage quota separate.
+func guestResourceQuotaName(err error) string {
+	if !apierrors.IsForbidden(err) {
+		return ""
+	}
+	_, detail, _ := strings.Cut(err.Error(), " is forbidden: ")
+	quota, ok := strings.CutPrefix(detail, "exceeded quota: ")
+	if !ok {
+		return ""
+	}
+	name, _, _ := strings.Cut(quota, ",")
+	return name
+}
+
 // The API server uses the same prefix for policy refusals and errors
 // evaluating a policy. Preserve retries for configuration and CEL failures.
+// The evaluation error follows the entire expression, which may span lines.
 var guestPolicyDenial = regexp.MustCompile(
-	`ValidatingAdmissionPolicy '[^']+'( with binding '[^']+')? denied request: (.+)`)
+	`(?s)ValidatingAdmissionPolicy '[^']+'( with binding '[^']+')? denied request: (.+)`)
 
 func guestPolicyDenied(message string) bool {
 	match := guestPolicyDenial.FindStringSubmatch(message)
@@ -410,7 +433,7 @@ func (w *guestPolicySyncWatcher) observeApplied(ctx context.Context, item *polic
 	if err != nil {
 		return guestStep("read guest binding", err)
 	}
-	if failure := guestModifyFailure(item, pvc); failure != nil {
+	if failure := guestModifyFailure(ctx, item, pvc); failure != nil {
 		// The fast lookup above may have missed a newly created static alias.
 		match, err := w.pvLists.read(ctx, item.Spec.PVCName, w.listGuestPVs)
 		if err != nil {
@@ -437,7 +460,8 @@ func (w *guestPolicySyncWatcher) observeApplied(ctx context.Context, item *polic
 // tenant request whose failure could predate the sweep.
 const guestQuotaClockSkew = 2 * time.Second
 
-func guestModifyFailure(item *policy.CnsVolumePolicySyncItem, pvc *corev1.PersistentVolumeClaim) *guestRejection {
+func guestModifyFailure(ctx context.Context, item *policy.CnsVolumePolicySyncItem,
+	pvc *corev1.PersistentVolumeClaim) *guestRejection {
 	target, status := item.Status.Guest.TargetVAC, pvc.Status.ModifyVolumeStatus
 	if status == nil || status.Status != corev1.PersistentVolumeClaimModifyVolumeInfeasible ||
 		status.TargetVolumeAttributesClassName != target || ptr.Deref(pvc.Spec.VolumeAttributesClassName, "") != target {
@@ -453,7 +477,21 @@ func guestModifyFailure(item *policy.CnsVolumePolicySyncItem, pvc *corev1.Persis
 	}
 	for _, c := range pvc.Status.Conditions {
 		if c.Type != corev1.PersistentVolumeClaimVolumeModifyVolumeError || c.Status != corev1.ConditionTrue ||
-			c.Message == "" || c.LastTransitionTime.Time.Before(earliest) {
+			c.Message == "" {
+			continue
+		}
+		if c.LastTransitionTime.IsZero() || c.LastTransitionTime.Time.Before(earliest) {
+			// Clock skew and an old condition are indistinguishable. Keep the
+			// unverified resizer message in guest logs only.
+			if c.LastTransitionTime.IsZero() {
+				failure.message = "guest PVC modification became infeasible. ModifyVolumeError has no timestamp"
+			} else {
+				failure.message = "guest PVC modification became infeasible. ModifyVolumeError predates " +
+					"the request window and may belong to an earlier modification"
+			}
+			logger.GetLogger(ctx).Debugf("Policy sync item %s: ignoring ModifyVolumeError on %s/%s "+
+				"(timestamp %s, cutoff %s): %s", item.Name, pvc.Namespace, pvc.Name, c.LastTransitionTime.Time,
+				earliest, c.Message)
 			continue
 		}
 		failure.message = c.Message
