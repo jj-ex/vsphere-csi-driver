@@ -48,10 +48,11 @@ const (
 
 var errPolicySyncAuthorization = errors.New("unable to verify policy sync authorization")
 
+// ValidatePolicySyncItem checks a guest response using an uncached Supervisor reader.
 // A namespace can contain multiple VKS clusters. RBAC grants pvCSI patch on the
 // whole item, so enforce ownership even when policy sync is disabled.
-func (h *CSISupervisorWebhook) validatePolicySyncItem(
-	ctx context.Context, req admission.Request) (resp admission.Response) {
+func ValidatePolicySyncItem(ctx context.Context, apiReader client.Reader,
+	req admission.Request) (resp admission.Response) {
 	const serviceAccountPrefix = "system:serviceaccount:"
 	const suffix = "-pvcsi"
 	user := req.UserInfo.Username
@@ -121,14 +122,14 @@ func (h *CSISupervisorWebhook) validatePolicySyncItem(
 	}
 
 	// A cached parent could still authorize a response after deletion or recreation.
-	if h.apiReader == nil {
+	if apiReader == nil {
 		log.Error("policy sync webhook API reader is not configured")
 		return admission.Errored(http.StatusInternalServerError, errPolicySyncAuthorization)
 	}
 	readCtx, cancel := context.WithTimeout(ctx, policySyncParentReadTimeout)
 	defer cancel()
 	var sweep policy.CnsVolumePolicySync
-	if err := h.apiReader.Get(readCtx, client.ObjectKey{Name: spec.SyncName}, &sweep); err != nil {
+	if err := apiReader.Get(readCtx, client.ObjectKey{Name: spec.SyncName}, &sweep); err != nil {
 		if apierrors.IsNotFound(err) {
 			return admission.Denied("policy sync no longer exists")
 		}

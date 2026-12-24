@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"regexp"
 	"strings"
 	"time"
 
@@ -28,12 +29,14 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	restclient "k8s.io/client-go/rest"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	policy "sigs.k8s.io/vsphere-csi-driver/v3/pkg/apis/cnsoperator/cnsvolumepolicysync/v1alpha1"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/cns-lib/crypto"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/csi/service/common"
+	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/csi/service/logger"
 )
 
 // A definitive rejection is reported on the item. Transport, discovery and
@@ -46,7 +49,7 @@ func (w *guestPolicySyncWatcher) readItem(ctx context.Context, key guestItemKey)
 	*policy.CnsVolumePolicySyncItem, error) {
 	item := &policy.CnsVolumePolicySyncItem{}
 	if err := w.items.Get(ctx, key.ObjectKey, item); err != nil {
-		return nil, client.IgnoreNotFound(err)
+		return nil, guestStep("read item", client.IgnoreNotFound(err))
 	}
 	if item.UID != key.uid || item.ResourceVersion == "" || !w.active(item) {
 		return nil, nil
@@ -70,10 +73,13 @@ func (w *guestPolicySyncWatcher) report(ctx context.Context, item *policy.CnsVol
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	return w.items.Patch(ctx, item.DeepCopy(), client.RawPatch(types.MergePatchType, patch))
+	return guestStep("report "+string(next.Phase),
+		w.items.Patch(ctx, item.DeepCopy(), client.RawPatch(types.MergePatchType, patch)))
 }
 
-func (w *guestPolicySyncWatcher) reconcile(ctx context.Context, key guestItemKey) error {
+func (w *guestPolicySyncWatcher) reconcile(parent context.Context, key guestItemKey) error {
+	ctx, cancel := context.WithTimeout(parent, guestPolicySyncDeadline)
+	defer cancel()
 	item, err := w.readItem(ctx, key)
 	if err != nil || item == nil {
 		return err
@@ -92,7 +98,12 @@ func (w *guestPolicySyncWatcher) reconcile(ctx context.Context, key guestItemKey
 		if err := w.report(ctx, item, prepared); err != nil {
 			return err
 		}
-		// Even a successful PATCH is not permission to use our local copy.
+		// The two live inventory rounds each have a bounded budget. The second
+		// starts from the persisted preparation even after a successful reply.
+		cancel()
+		nextCtx, stop := context.WithTimeout(parent, guestPolicySyncDeadline)
+		defer stop()
+		ctx = nextCtx
 		item, err = w.readItem(ctx, key)
 		if err != nil || item == nil {
 			return err
@@ -168,7 +179,7 @@ func (w *guestPolicySyncWatcher) checkBacking(ctx context.Context, item *policy.
 	s := item.Spec
 	pvc, err := w.supervisor.CoreV1().PersistentVolumeClaims(item.Namespace).Get(ctx, s.PVCName, metav1.GetOptions{})
 	if err != nil && !apierrors.IsNotFound(err) {
-		return err
+		return guestStep("read Supervisor PVC", err)
 	}
 	if apierrors.IsNotFound(err) || string(pvc.UID) != s.PVCUID || pvc.DeletionTimestamp != nil ||
 		pvc.Status.Phase != corev1.ClaimBound || pvc.Spec.VolumeName == "" {
@@ -192,25 +203,34 @@ func (w *guestPolicySyncWatcher) preflight(ctx context.Context, item *policy.Cns
 	var next policy.GuestSyncStatus
 	pv, pvc, err := w.readGuestBinding(ctx, item)
 	if err != nil {
-		return nil, next, err
+		return nil, next, guestStep("read guest binding", err)
 	}
 	s, g := item.Spec, item.Status.Guest
 	current := ptr.Deref(pvc.Spec.VolumeAttributesClassName, "")
 	if g != nil && current != g.TargetVAC && (g.PVCResourceVersion != pvc.ResourceVersion || g.PreviousVAC != current) {
 		return nil, next, &guestRejection{policy.ReasonStaleRequest, "guest PVC changed after preparation"}
 	}
-	// A new request must honor opt-out even when the tenant already chose the
-	// target. A committed change with a lost response still needs acknowledgment.
-	if g == nil || current != g.TargetVAC {
-		if err := w.checkGuestOptOut(ctx, pvc); err != nil {
-			return nil, next, err
-		}
+	if g != nil && current == g.TargetVAC {
+		// No new target is being selected. applyPrepared still verifies the
+		// frozen VAC UID and mapping, backing claim and live item.
+		return pvc, *g, nil
+	}
+	// A first pass must honor opt-out even if the tenant already chose the target.
+	if err := w.checkGuestOptOut(ctx, pvc); err != nil {
+		return nil, next, err
 	}
 	selection, err := w.vacLists.read(ctx, s.TargetVAC, w.listGuestVACs)
 	if err != nil {
-		return nil, next, err
+		return nil, next, guestStep("list guest VACs", err)
 	}
 	target := selection.vac
+	if g != nil && selection.reason == policy.ReasonAmbiguousVACInGuest {
+		// A new alias and a replacement of the recorded target are different failures.
+		if err := w.checkTarget(ctx, item, *g); err != nil {
+			return nil, next, err
+		}
+		return nil, next, &guestRejection{selection.reason, "multiple guest VACs map to the Supervisor target"}
+	}
 	if g != nil && (target == nil || target.Name != g.TargetVAC || string(target.UID) != g.TargetVACUID) {
 		return nil, next, &guestRejection{policy.ReasonStaleRequest, "guest target VAC changed after preparation"}
 	}
@@ -220,7 +240,7 @@ func (w *guestPolicySyncWatcher) preflight(ctx context.Context, item *policy.Cns
 	next = policy.GuestSyncStatus{Phase: policy.GuestSyncPhasePrepared, PVUID: string(pv.UID),
 		PVCResourceVersion: pvc.ResourceVersion, PreviousVAC: current,
 		TargetVAC: target.Name, TargetVACUID: string(target.UID)}
-	// No mutation is needed, including when a previous patch lost its reply.
+	// The tenant already requested this target before preparation.
 	if current == target.Name {
 		return pvc, next, nil
 	}
@@ -233,7 +253,7 @@ func (w *guestPolicySyncWatcher) preflight(ctx context.Context, item *policy.Cns
 func (w *guestPolicySyncWatcher) checkGuestOptOut(ctx context.Context, pvc *corev1.PersistentVolumeClaim) error {
 	ns, err := w.guest.CoreV1().Namespaces().Get(ctx, pvc.Namespace, metav1.GetOptions{})
 	if err != nil {
-		return err
+		return guestStep("read guest namespace", err)
 	}
 	if pvc.Annotations[common.AnnPolicySyncOptOut] == common.PolicySyncOptOutDisabled ||
 		ns.Annotations[common.AnnPolicySyncOptOut] == common.PolicySyncOptOutDisabled {
@@ -246,7 +266,7 @@ func (w *guestPolicySyncWatcher) checkGuestChange(ctx context.Context, pvc *core
 	previous string) error {
 	attached, err := w.attachmentLists.read(ctx, pvc.Spec.VolumeName, w.listGuestAttachments)
 	if err != nil {
-		return err
+		return guestStep("list attachments", err)
 	}
 	if attached {
 		return &guestRejection{policy.ReasonAttached, "guest PV has a VolumeAttachment"}
@@ -254,10 +274,14 @@ func (w *guestPolicySyncWatcher) checkGuestChange(ctx context.Context, pvc *core
 	if pvc.Status.ModifyVolumeStatus != nil || crypto.IsVACChangePending(pvc) {
 		return &guestRejection{policy.ReasonModifyInProgress, "guest PVC has a pending modification"}
 	}
-	if current := ptr.Deref(pvc.Spec.VolumeAttributesClassName, ""); current != "" {
+	current := ptr.Deref(pvc.Spec.VolumeAttributesClassName, "")
+	if current == "" && ptr.Deref(pvc.Spec.StorageClassName, "") == "" {
+		return &guestRejection{policy.ReasonStaleRequest, "guest PVC has neither a source VAC nor a StorageClass"}
+	}
+	if current != "" {
 		vac, err := w.guest.StorageV1().VolumeAttributesClasses().Get(ctx, current, metav1.GetOptions{})
 		if err != nil && !apierrors.IsNotFound(err) {
-			return err
+			return guestStep("read source VAC", err)
 		}
 		if previous == "" || apierrors.IsNotFound(err) || guestSupervisorVAC(vac) != previous {
 			return &guestRejection{policy.ReasonStaleRequest, "guest VAC does not map to the previous Supervisor VAC"}
@@ -270,13 +294,28 @@ func (w *guestPolicySyncWatcher) checkTarget(ctx context.Context, item *policy.C
 	prepared policy.GuestSyncStatus) error {
 	vac, err := w.guest.StorageV1().VolumeAttributesClasses().Get(ctx, prepared.TargetVAC, metav1.GetOptions{})
 	if err != nil && !apierrors.IsNotFound(err) {
-		return err
+		return guestStep("read target VAC", err)
 	}
 	if apierrors.IsNotFound(err) || string(vac.UID) != prepared.TargetVACUID ||
 		guestSupervisorVAC(vac) != item.Spec.TargetVAC {
-		return &guestRejection{policy.ReasonStaleRequest, "guest target VAC identity or mapping changed"}
+		return &guestRejection{policy.ReasonStaleRequest,
+			"guest target VAC identity or mapping changed. The PVC may already have been updated"}
 	}
 	return nil
+}
+
+type guestPVCPatcher func(context.Context, *corev1.PersistentVolumeClaim, []byte) (*corev1.PersistentVolumeClaim, error)
+
+// Each attempt must return to reconciliation to recheck the item and other
+// objects. Only the PVC itself is protected by the version in the merge patch.
+func guestPVCPatchOnce(api restclient.Interface) guestPVCPatcher {
+	return func(ctx context.Context, pvc *corev1.PersistentVolumeClaim, data []byte) (
+		*corev1.PersistentVolumeClaim, error) {
+		updated := &corev1.PersistentVolumeClaim{}
+		err := api.Patch(types.MergePatchType).Namespace(pvc.Namespace).Resource("persistentvolumeclaims").
+			Name(pvc.Name).MaxRetries(0).Body(data).Do(ctx).Into(updated)
+		return updated, err
+	}
 }
 
 func (w *guestPolicySyncWatcher) patchGuestVAC(ctx context.Context, item *policy.CnsVolumePolicySyncItem,
@@ -294,13 +333,12 @@ func (w *guestPolicySyncWatcher) patchGuestVAC(ctx context.Context, item *policy
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	updated, err := w.guest.CoreV1().PersistentVolumeClaims(pvc.Namespace).Patch(ctx, pvc.Name, types.MergePatchType,
-		data, metav1.PatchOptions{})
+	updated, err := w.patchPVC(ctx, pvc, data)
 	if err != nil {
 		if guestWebhookDenied(err) {
 			return nil, &guestRejection{policy.ReasonGuestWebhookDenied, err.Error()}
 		}
-		return nil, err
+		return nil, guestStep("patch guest PVC", err)
 	}
 	if updated.UID != pvc.UID || ptr.Deref(updated.Spec.VolumeAttributesClassName, "") != g.TargetVAC {
 		return nil, errors.New("guest PVC update did not retain the requested VAC")
@@ -312,7 +350,42 @@ func (w *guestPolicySyncWatcher) patchGuestVAC(ctx context.Context, item *policy
 	return updated, nil
 }
 
+// The API server uses the same prefix for policy refusals and errors
+// evaluating a policy. Preserve retries for configuration and CEL failures.
+var guestPolicyDenial = regexp.MustCompile(
+	`ValidatingAdmissionPolicy '[^']+'( with binding '[^']+')? denied request: (.+)`)
+
+func guestPolicyDenied(message string) bool {
+	match := guestPolicyDenial.FindStringSubmatch(message)
+	if match == nil {
+		return false
+	}
+	for _, transient := range []string{"failed to configure ", "failed messageExpression:",
+		"compilation failed", "compilation error:", "resulted in error:", "running out of cost budget",
+		"runtime cost could not be calculated", "internal error compiling", "failed to prepare "} {
+		if strings.Contains(match[2], transient) {
+			return false
+		}
+	}
+	return true
+}
+
 func guestWebhookDenied(err error) bool {
+	if apierrors.IsInvalid(err) || apierrors.IsForbidden(err) || apierrors.IsRequestEntityTooLargeError(err) {
+		var status apierrors.APIStatus
+		if errors.As(err, &status) {
+			if details := status.Status().Details; details != nil {
+				for _, cause := range details.Causes {
+					if guestPolicyDenied(cause.Message) {
+						return true
+					}
+				}
+			}
+			if guestPolicyDenied(status.Status().Message) {
+				return true
+			}
+		}
+	}
 	if !apierrors.IsForbidden(err) && !apierrors.IsInvalid(err) && !apierrors.IsBadRequest(err) {
 		return false
 	}
@@ -327,25 +400,29 @@ func guestWebhookDenied(err error) bool {
 
 // Once Applied, only a matching modify failure can change the guest record.
 func (w *guestPolicySyncWatcher) observeApplied(ctx context.Context, item *policy.CnsVolumePolicySyncItem) error {
+	log := logger.GetLogger(ctx)
 	_, pvc, err := w.readGuestBinding(ctx, item)
 	var rejected *guestRejection
 	if errors.As(err, &rejected) {
+		log.Debugf("Ignoring observation for policy sync item %s: %v", item.Name, rejected)
 		return nil
 	}
 	if err != nil {
-		return err
+		return guestStep("read guest binding", err)
 	}
 	if failure := guestModifyFailure(item, pvc); failure != nil {
 		// The fast lookup above may have missed a newly created static alias.
 		match, err := w.pvLists.read(ctx, item.Spec.PVCName, w.listGuestPVs)
 		if err != nil {
-			return err
+			return guestStep("verify guest PV", err)
 		}
 		if match.duplicate || match.pv == nil || string(match.pv.UID) != item.Status.Guest.PVUID {
+			log.Debugf("Ignoring modify failure for policy sync item %s: expected a unique matching PV", item.Name)
 			return nil
 		}
 		if err := w.checkTarget(ctx, item, *item.Status.Guest); err != nil {
 			if errors.As(err, &rejected) {
+				log.Debugf("Ignoring modify failure for policy sync item %s: %v", item.Name, rejected)
 				return nil
 			}
 			return err
@@ -355,6 +432,11 @@ func (w *guestPolicySyncWatcher) observeApplied(ctx context.Context, item *polic
 	return nil
 }
 
+// Guest resizer and Supervisor clocks may straddle a whole-second boundary.
+// Allow two seconds only for a new target, never for an already-targeted
+// tenant request whose failure could predate the sweep.
+const guestQuotaClockSkew = 2 * time.Second
+
 func guestModifyFailure(item *policy.CnsVolumePolicySyncItem, pvc *corev1.PersistentVolumeClaim) *guestRejection {
 	target, status := item.Status.Guest.TargetVAC, pvc.Status.ModifyVolumeStatus
 	if status == nil || status.Status != corev1.PersistentVolumeClaimModifyVolumeInfeasible ||
@@ -362,9 +444,16 @@ func guestModifyFailure(item *policy.CnsVolumePolicySyncItem, pvc *corev1.Persis
 		return nil
 	}
 	failure := &guestRejection{policy.ReasonInfeasible, "guest PVC modification became infeasible"}
+	if item.Status.GuestRequestedTime.IsZero() {
+		return failure
+	}
+	earliest := item.Status.GuestRequestedTime.Time
+	if item.Status.Guest.PreviousVAC != target {
+		earliest = earliest.Add(-guestQuotaClockSkew)
+	}
 	for _, c := range pvc.Status.Conditions {
 		if c.Type != corev1.PersistentVolumeClaimVolumeModifyVolumeError || c.Status != corev1.ConditionTrue ||
-			c.Message == "" || c.LastTransitionTime.Before(item.Status.GuestRequestedTime) {
+			c.Message == "" || c.LastTransitionTime.Time.Before(earliest) {
 			continue
 		}
 		failure.message = c.Message

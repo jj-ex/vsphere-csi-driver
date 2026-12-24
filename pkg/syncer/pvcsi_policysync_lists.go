@@ -36,10 +36,11 @@ import (
 const guestPolicySyncListBatchDelay = 10 * time.Millisecond
 
 type guestPolicySyncListBatch[T any] struct {
-	keys    sets.Set[string]
-	done    chan struct{}
-	results map[string]T
-	err     error
+	keys           sets.Set[string]
+	done           chan struct{}
+	results        map[string]T
+	err            error
+	leaderCanceled bool
 }
 
 type guestPolicySyncLists[T any] struct {
@@ -52,6 +53,17 @@ type guestPolicySyncLists[T any] struct {
 // snapshot, even if a previous list is still running.
 func (l *guestPolicySyncLists[T]) read(ctx context.Context, key string,
 	list func(context.Context, sets.Set[string]) (map[string]T, error)) (T, error) {
+	result, err, retry := l.readBatch(ctx, key, list)
+	if retry && ctx.Err() == nil {
+		// A leader can be near its own deadline when a healthy worker joins.
+		// Join one fresh batch before falling back to ordinary queue backoff.
+		result, err, _ = l.readBatch(ctx, key, list)
+	}
+	return result, err
+}
+
+func (l *guestPolicySyncLists[T]) readBatch(ctx context.Context, key string,
+	list func(context.Context, sets.Set[string]) (map[string]T, error)) (T, error, bool) {
 	l.mu.Lock()
 	batch := l.pending
 	leader := batch == nil
@@ -73,18 +85,19 @@ func (l *guestPolicySyncLists[T]) read(ctx context.Context, key string,
 		l.pending = nil
 		l.mu.Unlock()
 
-		// A canceled leader aborts this list. Other callers retry through the queue.
+		// Close the batch even when the leader timed out before the first page.
 		if batch.err = ctx.Err(); batch.err == nil {
 			batch.results, batch.err = list(ctx, batch.keys)
 		}
+		batch.leaderCanceled = batch.err != nil && ctx.Err() != nil
 		close(batch.done)
 	}
 	select {
 	case <-ctx.Done():
 		var zero T
-		return zero, ctx.Err()
+		return zero, ctx.Err(), false
 	case <-batch.done:
-		return batch.results[key], batch.err
+		return batch.results[key], batch.err, !leader && batch.leaderCanceled
 	}
 }
 

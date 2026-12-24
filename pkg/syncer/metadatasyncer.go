@@ -645,24 +645,11 @@ func InitMetadataSyncer(ctx context.Context, clusterFlavor cnstypes.CnsClusterFl
 	volumeInfoCrDeletionMap = make(map[commontypes.FQDN]map[string]bool)
 
 	if metadataSyncer.clusterFlavor == cnstypes.CnsClusterFlavorGuest {
-		// Initialize client to supervisor cluster, if metadata syncer is being
-		// initialized for guest clusters.
-		restClientConfig := k8s.GetRestClientConfigForSupervisor(ctx,
-			metadataSyncer.configInfo.GetCfg().GC.Endpoint, metadataSyncer.configInfo.GetCfg().GC.Port)
-		metadataSyncer.cnsOperatorClient, err = k8s.NewClientForGroup(ctx,
-			restClientConfig, cnsoperatorv1alpha1.GroupName)
-		if err != nil {
-			log.Errorf("Creating Cns Operator client failed. Err: %v", err)
+		if err := metadataSyncer.configureGuestSupervisor(ctx, metadataSyncer.configInfo.GetCfg(),
+			k8s.GetRestClientConfigForSupervisor, cnsconfig.GetSupervisorNamespace); err != nil {
 			return err
 		}
-
-		// Keep the guest client for PV events and full-sync reconciliation.
 		metadataSyncer.guestClient = k8sClient
-		metadataSyncer.supervisorClient, err = k8s.NewSupervisorClient(ctx, restClientConfig)
-		if err != nil {
-			log.Errorf("Failed to create supervisorClient. Error: %+v", err)
-			return err
-		}
 
 		// Warm up the cached snapshot clients so the first delete event / full sync does not pay the
 		// creation cost. Non-fatal: getCachedSnapshotClients lazily (re)creates and caches them on
@@ -1005,7 +992,7 @@ func InitMetadataSyncer(ctx context.Context, clusterFlavor cnstypes.CnsClusterFl
 		stopPolicySync := startGuestPolicySync(ctx, stopCh, IsCNSBatchRelocatePolicySyncEnabled,
 			IsVMPVCStoragePolicyMutabilityEnabled, func(ctx context.Context) {
 				runGuestPolicySync(ctx, metadataSyncer, guestPolicySyncVACServed, cnsconfig.GetSupervisorNamespace,
-					common.DefaultFeatureEnablementCheckInterval)
+					guestPVCPatchOnce(k8sClient.CoreV1().RESTClient()), common.DefaultFeatureEnablementCheckInterval)
 			})
 		defer stopPolicySync()
 	}
@@ -3180,6 +3167,52 @@ func (r syncerReloader) ReloadConfiguration(reconnectToVC bool) error {
 	return ReloadConfiguration(r.metadataSyncer, reconnectToVC)
 }
 
+// These are the non-secret inputs of GetRestClientConfigForSupervisor.
+// Retain the actual CA bundle since the path is unchanged on rotation.
+type guestSupervisorConnection struct {
+	host, tokenFile, caFile, caBundle string
+	qps                               float32
+	burst                             int
+}
+
+// Called at initialization or under the reload lock. A token-only refresh
+// needs no replacement: client-go reads the rotated BearerTokenFile itself.
+func (s *metadataSyncInformer) configureGuestSupervisor(ctx context.Context, cfg *cnsconfig.Config,
+	build func(context.Context, string, string) *restclient.Config,
+	readNamespace func(context.Context) (string, error)) error {
+	rc := build(ctx, cfg.GC.Endpoint, cfg.GC.Port)
+	if rc == nil {
+		return errors.New("failed to load Supervisor client configuration")
+	}
+	tls := restclient.AnonymousClientConfig(rc)
+	if err := restclient.LoadTLSFiles(tls); err != nil {
+		return fmt.Errorf("read Supervisor CA: %w", err)
+	}
+	conn := guestSupervisorConnection{
+		host: rc.Host, tokenFile: rc.BearerTokenFile, caFile: rc.CAFile, caBundle: string(tls.CAData),
+		qps: rc.QPS, burst: rc.Burst,
+	}
+	if s.guestPolicySyncCancel != nil && conn.tokenFile != "" && s.guestConnection == conn &&
+		cfg.GC == s.configInfo.GetCfg().GC {
+		namespace, err := readNamespace(ctx)
+		if err == nil && strings.TrimSpace(namespace) == s.guestPolicySyncNamespace {
+			s.configInfo.SetCfg(cfg)
+			return nil
+		}
+	}
+	cns, err := k8s.NewClientForGroup(ctx, rc, cnsoperatorv1alpha1.GroupName)
+	if err != nil {
+		return fmt.Errorf("create Supervisor CNS client: %w", err)
+	}
+	core, err := k8s.NewSupervisorClient(ctx, rc)
+	if err != nil {
+		return fmt.Errorf("create Supervisor core client: %w", err)
+	}
+	s.replaceGuestSupervisorClients(cfg, core, cns)
+	s.guestConnection = conn
+	return nil
+}
+
 // ReloadConfiguration reloads configuration from the secret, and update
 // controller's cached configs. The function takes metadatasyncerInformer and
 // reconnectToVCFromNewConfig as parameters. If reconnectToVCFromNewConfig
@@ -3211,20 +3244,8 @@ func ReloadConfiguration(metadataSyncer *metadataSyncInformer, reconnectToVCFrom
 	}
 
 	if metadataSyncer.clusterFlavor == cnstypes.CnsClusterFlavorGuest {
-		var err error
-		restClientConfig := k8s.GetRestClientConfigForSupervisor(ctx,
-			cfg.GC.Endpoint, cfg.GC.Port)
-		cnsClient, err := k8s.NewClientForGroup(ctx,
-			restClientConfig, cnsoperatorv1alpha1.GroupName)
-		if err != nil {
-			return logger.LogNewErrorf(log, "failed to create cns operator client. Err: %v", err)
-		}
-
-		supervisorClient, err := k8s.NewSupervisorClient(ctx, restClientConfig)
-		if err != nil {
-			return logger.LogNewErrorf(log, "failed to create supervisorClient. Error: %+v", err)
-		}
-		metadataSyncer.replaceGuestSupervisorClients(cfg, supervisorClient, cnsClient)
+		return metadataSyncer.configureGuestSupervisor(ctx, cfg, k8s.GetRestClientConfigForSupervisor,
+			cnsconfig.GetSupervisorNamespace)
 	}
 
 	if metadataSyncer.clusterFlavor != cnstypes.CnsClusterFlavorWorkload &&

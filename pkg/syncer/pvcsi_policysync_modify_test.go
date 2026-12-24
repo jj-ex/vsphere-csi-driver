@@ -20,6 +20,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -131,6 +132,11 @@ func newGuestPolicySyncFixture(t *testing.T) *guestPolicySyncFixture {
 	require.NoError(t, indexer.Add(pv.DeepCopy()))
 	w := &guestPolicySyncWatcher{
 		guest: guest, supervisor: sv, items: cns, namespace: backing.Namespace,
+		patchPVC: func(ctx context.Context, pvc *corev1.PersistentVolumeClaim, data []byte) (
+			*corev1.PersistentVolumeClaim, error) {
+			return guest.CoreV1().PersistentVolumeClaims(pvc.Namespace).Patch(ctx, pvc.Name,
+				k8stypes.MergePatchType, data, metav1.PatchOptions{})
+		},
 		clusterName: "vks", clusterUID: "vks-uid", pvIndexer: indexer,
 	}
 	return &guestPolicySyncFixture{
@@ -194,25 +200,48 @@ func TestGuestPolicySyncListsBatchConcurrentChecks(t *testing.T) {
 }
 
 func TestGuestPolicySyncLooksForAliasesAndAttachmentsOnLaterPages(t *testing.T) {
-	t.Run("PV alias on second page", func(t *testing.T) {
+	for _, first := range []bool{true, false} {
+		t.Run(fmt.Sprintf("alias first %t", first), func(t *testing.T) {
+			f := newGuestPolicySyncFixture(t)
+			pages := 0
+			f.guest.PrependReactor("list", "persistentvolumes", func(a clienttesting.Action) (bool, runtime.Object, error) {
+				pages++
+				pv := f.pv.DeepCopy()
+				if (pages%2 == 1) == first {
+					pv.Name = "alias"
+				}
+				page := &corev1.PersistentVolumeList{Items: []corev1.PersistentVolume{*pv}}
+				if pages%2 == 1 {
+					page.Continue = "next"
+				}
+				return true, page, nil
+			})
+			matches, err := f.w.listGuestPVs(t.Context(), sets.New(f.backing.Name))
+			require.NoError(t, err)
+			require.True(t, matches[f.backing.Name].duplicate)
+			require.NoError(t, f.w.reconcile(t.Context(), f.key))
+			require.Equal(t, 4, pages)
+			require.Zero(t, countPolicySyncPVCPatches(f.guest.Actions()))
+			require.Equal(t, policy.ReasonStaleRequest, string(f.live(t).Status.Guest.Reason))
+		})
+	}
+	t.Run("VAC alias on second page", func(t *testing.T) {
 		f := newGuestPolicySyncFixture(t)
 		pages := 0
-		f.guest.PrependReactor("list", "persistentvolumes", func(clienttesting.Action) (bool, runtime.Object, error) {
+		f.guest.PrependReactor("list", "volumeattributesclasses", func(clienttesting.Action) (bool, runtime.Object, error) {
 			pages++
+			page := &storagev1.VolumeAttributesClassList{Items: []storagev1.VolumeAttributesClass{
+				*testPolicySyncVAC(fmt.Sprintf("alias-%d", pages), "new"),
+			}}
 			if pages == 1 {
-				return true, &corev1.PersistentVolumeList{
-					ListMeta: metav1.ListMeta{Continue: "next"},
-					Items:    []corev1.PersistentVolume{*f.pv},
-				}, nil
+				page.Continue = "next"
 			}
-			alias := f.pv.DeepCopy()
-			alias.Name = "late-alias"
-			return true, &corev1.PersistentVolumeList{Items: []corev1.PersistentVolume{*alias}}, nil
+			return true, page, nil
 		})
 		require.NoError(t, f.w.reconcile(t.Context(), f.key))
 		require.Equal(t, 2, pages)
+		require.Equal(t, policy.ReasonAmbiguousVACInGuest, string(f.live(t).Status.Guest.Reason))
 		require.Zero(t, countPolicySyncPVCPatches(f.guest.Actions()))
-		require.Equal(t, policy.ReasonStaleRequest, string(f.live(t).Status.Guest.Reason))
 	})
 
 	t.Run("pending attachment on second page", func(t *testing.T) {
@@ -398,6 +427,9 @@ func TestGuestPolicySyncLateFailure(t *testing.T) {
 		age             time.Duration
 	}{
 		{"quota", quota, policy.ReasonQuotaExceeded, 0},
+		{"guest ahead", quota, policy.ReasonQuotaExceeded, time.Second},
+		{"within skew", quota, policy.ReasonQuotaExceeded, -guestQuotaClockSkew},
+		{"outside skew", quota, policy.ReasonInfeasible, -guestQuotaClockSkew - time.Second},
 		{"old condition", quota, policy.ReasonInfeasible, -time.Hour},
 		{"RBAC", "storage quota webhook denied VAC change for volume X: user cannot patch", policy.ReasonInfeasible, 0},
 		{"unrelated", `admission webhook "other" denied the request: insufficient storage quota`, policy.ReasonInfeasible, 0},
@@ -414,7 +446,8 @@ func TestGuestPolicySyncLateFailure(t *testing.T) {
 				TargetVolumeAttributesClassName: "other", Status: corev1.PersistentVolumeClaimModifyVolumeInfeasible}
 			pvc.Status.Conditions = []corev1.PersistentVolumeClaimCondition{{
 				Type:   corev1.PersistentVolumeClaimVolumeModifyVolumeError,
-				Status: corev1.ConditionTrue, Message: tc.msg, LastTransitionTime: metav1.NewTime(time.Now().Add(tc.age))}}
+				Status: corev1.ConditionTrue, Message: tc.msg,
+				LastTransitionTime: metav1.NewTime(item.Status.GuestRequestedTime.Add(tc.age))}}
 			f.updatePVC(t, pvc)
 			require.NoError(t, f.w.reconcile(t.Context(), f.key))
 			require.Equal(t, policy.GuestSyncPhaseApplied, f.live(t).Status.Guest.Phase)
@@ -432,6 +465,12 @@ func TestGuestPolicySyncLateFailure(t *testing.T) {
 func TestGuestPolicySyncRequiresActiveRequest(t *testing.T) {
 	type item = policy.CnsVolumePolicySyncItem
 	for name, change := range map[string]func(*item){
+		"deleting":                 func(i *item) { i.DeletionTimestamp = ptr.To(metav1.Now()) },
+		"unexpected name":          func(i *item) { i.Name = "other" },
+		"owner kind":               func(i *item) { i.OwnerReferences[0].Kind = "Other" },
+		"owner version":            func(i *item) { i.OwnerReferences[0].APIVersion = "v1" },
+		"owner name":               func(i *item) { i.OwnerReferences[0].Name = "other" },
+		"native intent":            func(i *item) { i.Status.NativePatch = &policy.NativePatchStatus{} },
 		"wrong guest":              func(i *item) { i.Spec.GuestCluster = "other" },
 		"recreated cluster":        func(i *item) { i.Spec.GuestClusterID = "new-uid" },
 		"missing scanned identity": func(i *item) { i.Spec.GuestPVCUID = "" },
@@ -450,6 +489,10 @@ func TestGuestPolicySyncRequiresActiveRequest(t *testing.T) {
 			f := newGuestPolicySyncFixture(t)
 			item := f.live(t)
 			change(item)
+			require.False(t, f.w.active(item))
+			if item.DeletionTimestamp != nil || item.Name != f.key.Name {
+				return // Both fields are server managed on UPDATE.
+			}
 			require.NoError(t, f.cns.Update(t.Context(), item))
 			require.NoError(t, f.w.reconcile(t.Context(), f.key))
 			assert.Empty(t, f.guest.Actions())
@@ -495,6 +538,29 @@ func TestGuestPolicySyncPreflight(t *testing.T) {
 			_, err := f.guest.CoreV1().PersistentVolumes().Update(t.Context(), f.pv, metav1.UpdateOptions{})
 			require.NoError(t, err)
 		}},
+		{"missing current VAC", policy.ReasonStaleRequest, func(t *testing.T, f *guestPolicySyncFixture) {
+			require.NoError(t, f.guest.StorageV1().VolumeAttributesClasses().Delete(t.Context(), policySyncTestOldVAC,
+				metav1.DeleteOptions{}))
+		}},
+		{"remapped current VAC", policy.ReasonStaleRequest, func(t *testing.T, f *guestPolicySyncFixture) {
+			_, err := f.guest.StorageV1().VolumeAttributesClasses().Update(t.Context(),
+				testPolicySyncVAC(policySyncTestOldVAC, "third"), metav1.UpdateOptions{})
+			require.NoError(t, err)
+		}},
+		{"no previous VAC", policy.ReasonStaleRequest, func(t *testing.T, f *guestPolicySyncFixture) {
+			item := f.live(t)
+			item.Spec.PreviousVAC = ""
+			require.NoError(t, f.cns.Update(t.Context(), item))
+			f.backing.Spec.VolumeAttributesClassName = nil
+			f.backing.Status.CurrentVolumeAttributesClassName = nil
+			f.updateBacking(t)
+		}},
+		{"wrong VAC driver", policy.ReasonNoVACInGuest, func(t *testing.T, f *guestPolicySyncFixture) {
+			v := testPolicySyncVAC(policySyncTestGuestVAC, "new")
+			v.DriverName = "other.csi.test"
+			_, err := f.guest.StorageV1().VolumeAttributesClasses().Update(t.Context(), v, metav1.UpdateOptions{})
+			require.NoError(t, err)
+		}},
 		{"missing VAC", policy.ReasonNoVACInGuest, func(t *testing.T, f *guestPolicySyncFixture) {
 			require.NoError(t, f.guest.StorageV1().VolumeAttributesClasses().Delete(t.Context(), policySyncTestGuestVAC,
 				metav1.DeleteOptions{}))
@@ -507,6 +573,8 @@ func TestGuestPolicySyncPreflight(t *testing.T) {
 		{"conflicting parameter case", policy.ReasonNoVACInGuest, func(t *testing.T, f *guestPolicySyncFixture) {
 			v := testPolicySyncVAC(policySyncTestGuestVAC, "new")
 			v.Parameters["SVVOLUMEATTRIBUTESCLASS"] = "NEW"
+			v.Parameters["svVolumeAttributesClass"] = "other"
+			require.Empty(t, guestSupervisorVAC(v))
 			_, err := f.guest.StorageV1().VolumeAttributesClasses().Update(t.Context(), v, metav1.UpdateOptions{})
 			require.NoError(t, err)
 		}},
@@ -607,6 +675,7 @@ func TestGuestPolicySyncNoOpAndEmptyVAC(t *testing.T) {
 		f := newGuestPolicySyncFixture(t)
 		f.pvc.Spec.VolumeAttributesClassName = nil
 		f.pvc.Status.CurrentVolumeAttributesClassName = nil
+		f.pvc.Spec.StorageClassName = ptr.To("source")
 		if already {
 			f.pvc.Spec.VolumeAttributesClassName = ptr.To(policySyncTestGuestVAC)
 		}
@@ -730,4 +799,280 @@ func TestGuestPolicySyncTransientDenial(t *testing.T) {
 			errors.New(`admission webhook "guest" denied the request: `+msg))
 		require.False(t, guestWebhookDenied(err), msg)
 	}
+}
+
+func TestGuestPolicySyncBindingGuards(t *testing.T) {
+	type pv = corev1.PersistentVolume
+	type claim = corev1.PersistentVolumeClaim
+	for name, change := range map[string]func(*pv, *claim){
+		"PV deleting": func(p *pv, _ *claim) { p.DeletionTimestamp = ptr.To(metav1.Now()) },
+		"PV released": func(p *pv, _ *claim) { p.Status.Phase = corev1.VolumeReleased },
+		"PV driver":   func(p *pv, _ *claim) { p.Spec.CSI.Driver = "other.csi.test" },
+		"PV file": func(p *pv, _ *claim) {
+			p.Spec.AccessModes = []corev1.PersistentVolumeAccessMode{corev1.ReadWriteMany}
+		},
+		"PV FVS":       func(p *pv, _ *claim) { p.Spec.StorageClassName = common.StorageClassVsanFileServicePolicy },
+		"PVC UID":      func(_ *pv, c *claim) { c.UID = "other" },
+		"PVC deleting": func(_ *pv, c *claim) { c.DeletionTimestamp = ptr.To(metav1.Now()) },
+		"PVC version":  func(_ *pv, c *claim) { c.ResourceVersion = "" },
+		"PVC pending":  func(_ *pv, c *claim) { c.Status.Phase = corev1.ClaimPending },
+		"PVC binding":  func(_ *pv, c *claim) { c.Spec.VolumeName = "other" },
+		"PVC FVS":      func(_ *pv, c *claim) { c.Spec.StorageClassName = ptr.To(common.StorageClassVsanFileServicePolicy) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newGuestPolicySyncFixture(t)
+			change(f.pv, f.pvc)
+			f.guest.PrependReactor("list", "persistentvolumes", func(clienttesting.Action) (bool, runtime.Object, error) {
+				return true, &corev1.PersistentVolumeList{Items: []pv{*f.pv}}, nil
+			})
+			f.guest.PrependReactor("get", "persistentvolumeclaims", func(clienttesting.Action) (bool, runtime.Object, error) {
+				return true, f.pvc, nil
+			})
+			require.NoError(t, f.w.reconcile(t.Context(), f.key))
+			g := f.live(t).Status.Guest
+			require.Equal(t, policy.ReasonStaleRequest, string(g.Reason))
+			require.Empty(t, g.PVCResourceVersion)
+			require.Zero(t, countPolicySyncPVCPatches(f.guest.Actions()))
+		})
+	}
+}
+
+func TestGuestPolicySyncMissingSource(t *testing.T) {
+	for _, sc := range []*string{nil, ptr.To("")} {
+		f := newGuestPolicySyncFixture(t)
+		f.pvc.Spec.StorageClassName = sc
+		f.pvc.Spec.VolumeAttributesClassName = nil
+		f.pvc.Status.CurrentVolumeAttributesClassName = nil
+		f.updatePVC(t, f.pvc)
+		require.NoError(t, f.w.reconcile(t.Context(), f.key))
+		g := f.live(t).Status.Guest
+		require.Equal(t, policy.ReasonStaleRequest, string(g.Reason))
+		require.Contains(t, g.Message, "StorageClass")
+		require.Empty(t, g.PVCResourceVersion)
+		require.Zero(t, countPolicySyncPVCPatches(f.guest.Actions()))
+	}
+}
+
+func TestGuestPolicySyncPreparedRecovery(t *testing.T) {
+	for _, tc := range []struct {
+		name                               string
+		committed, alias, optOut, replaced bool
+		reason                             string
+	}{
+		{"new alias", false, true, false, false, policy.ReasonAmbiguousVACInGuest},
+		{"alias after commit", true, true, false, false, ""},
+		{"opt out after commit", true, false, true, false, ""},
+		{"opt out before patch", false, false, true, false, policy.ReasonGuestOptedOut},
+		{"replacement after commit", true, false, false, true, policy.ReasonStaleRequest},
+		{"alias with replacement", false, true, false, true, policy.ReasonStaleRequest},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newGuestPolicySyncFixture(t)
+			ctx := t.Context()
+			// Lose the reply to Prepared, or fail the Applied report before it persists.
+			f.w.items = guestItemClient{WithWatch: f.cns,
+				before: func(i *policy.CnsVolumePolicySyncItem, _ []byte) error {
+					if tc.committed && i.Status.Guest != nil {
+						return apierrors.NewTimeoutError("report", 0)
+					}
+					return nil
+				},
+				after: func(*policy.CnsVolumePolicySyncItem) error {
+					if !tc.committed {
+						return apierrors.NewTimeoutError("prepare", 0)
+					}
+					return nil
+				}}
+			require.True(t, apierrors.IsTimeout(f.w.reconcile(ctx, f.key)))
+			f.w.items = f.cns
+			prepared := f.live(t)
+			require.Equal(t, policy.GuestSyncPhasePrepared, prepared.Status.Guest.Phase)
+			prepared.Status.Guest.LastTransitionTime = metav1.Time{}
+			require.False(t, f.w.active(prepared))
+			vacs := f.guest.StorageV1().VolumeAttributesClasses()
+			if tc.alias {
+				_, err := vacs.Create(ctx, testPolicySyncVAC("alias", "new"), metav1.CreateOptions{})
+				require.NoError(t, err)
+			}
+			if tc.replaced {
+				target := testPolicySyncVAC(policySyncTestGuestVAC, "new")
+				target.UID = "replacement"
+				_, err := vacs.Update(ctx, target, metav1.UpdateOptions{})
+				require.NoError(t, err)
+			}
+			if tc.optOut {
+				f.ns.Annotations = map[string]string{common.AnnPolicySyncOptOut: "disabled"}
+				_, err := f.guest.CoreV1().Namespaces().Update(ctx, f.ns, metav1.UpdateOptions{})
+				require.NoError(t, err)
+			}
+			f.guest.ClearActions()
+			require.NoError(t, f.w.reconcile(ctx, f.key))
+			g := f.live(t).Status.Guest
+			require.Equal(t, tc.reason, string(g.Reason))
+			if tc.reason == "" {
+				require.Equal(t, policy.GuestSyncPhaseApplied, g.Phase)
+			}
+			require.Zero(t, countPolicySyncPVCPatches(f.guest.Actions()))
+			if tc.committed {
+				for _, a := range f.guest.Actions() {
+					require.False(t, a.Matches("list", "volumeattributesclasses"))
+				}
+			}
+		})
+	}
+}
+
+func TestGuestPolicySyncPostPatchChecks(t *testing.T) {
+	for _, tc := range []struct{ name, reason string }{
+		{"target remapped", policy.ReasonStaleRequest}, {"immediate failure", policy.ReasonInfeasible},
+		{"wrong claim", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newGuestPolicySyncFixture(t)
+			patch := f.w.patchPVC
+			f.w.patchPVC = func(ctx context.Context, pvc *corev1.PersistentVolumeClaim, data []byte) (
+				*corev1.PersistentVolumeClaim, error) {
+				updated, err := patch(ctx, pvc, data)
+				require.NoError(t, err)
+				switch tc.name {
+				case "target remapped":
+					_, err = f.guest.StorageV1().VolumeAttributesClasses().Update(ctx,
+						testPolicySyncVAC(policySyncTestGuestVAC, "other"), metav1.UpdateOptions{})
+					require.NoError(t, err)
+				case "immediate failure":
+					updated.Status.ModifyVolumeStatus = &corev1.ModifyVolumeStatus{
+						Status:                          corev1.PersistentVolumeClaimModifyVolumeInfeasible,
+						TargetVolumeAttributesClassName: policySyncTestGuestVAC}
+				case "wrong claim":
+					updated.UID = "replacement"
+				}
+				return updated, nil
+			}
+			err := f.w.reconcile(t.Context(), f.key)
+			if tc.reason == "" {
+				require.Error(t, err)
+				require.Equal(t, policy.GuestSyncPhasePrepared, f.live(t).Status.Guest.Phase)
+			} else {
+				require.NoError(t, err)
+				require.Equal(t, tc.reason, string(f.live(t).Status.Guest.Reason))
+			}
+			require.Equal(t, 1, countPolicySyncPVCPatches(f.guest.Actions()))
+		})
+	}
+}
+
+func TestGuestPolicySyncAppliedIdentity(t *testing.T) {
+	for _, name := range []string{"binding", "PV alias", "target UID", "target deleted", "guest target"} {
+		t.Run(name, func(t *testing.T) {
+			f := newGuestPolicySyncFixture(t)
+			ctx := t.Context()
+			require.NoError(t, f.w.reconcile(ctx, f.key))
+			pvc := f.guestPVC(t)
+			pvc.Status.ModifyVolumeStatus = &corev1.ModifyVolumeStatus{
+				Status:                          corev1.PersistentVolumeClaimModifyVolumeInfeasible,
+				TargetVolumeAttributesClassName: policySyncTestGuestVAC}
+			switch name {
+			case "binding":
+				pvc.Spec.VolumeName = "another"
+			case "PV alias":
+				alias := f.pv.DeepCopy()
+				alias.Name = "late"
+				alias.UID = "alias"
+				_, err := f.guest.CoreV1().PersistentVolumes().Create(ctx, alias, metav1.CreateOptions{})
+				require.NoError(t, err)
+			case "target UID":
+				vac := testPolicySyncVAC(policySyncTestGuestVAC, "new")
+				vac.UID = "different"
+				_, err := f.guest.StorageV1().VolumeAttributesClasses().Update(ctx, vac, metav1.UpdateOptions{})
+				require.NoError(t, err)
+			case "target deleted":
+				require.NoError(t, f.guest.StorageV1().VolumeAttributesClasses().Delete(ctx, policySyncTestGuestVAC,
+					metav1.DeleteOptions{}))
+			case "guest target":
+				pvc.Spec.VolumeAttributesClassName = ptr.To("another")
+			}
+			f.updatePVC(t, pvc)
+			require.NoError(t, f.w.reconcile(ctx, f.key))
+			require.Equal(t, policy.GuestSyncPhaseApplied, f.live(t).Status.Guest.Phase)
+			require.Equal(t, 1, countPolicySyncPVCPatches(f.guest.Actions()))
+		})
+	}
+}
+
+func TestGuestPolicySyncPolicyDenials(t *testing.T) {
+	const prefix = "ValidatingAdmissionPolicy 'guard' with binding 'tenant' denied request: "
+	for _, tc := range []struct {
+		code   int32
+		reason metav1.StatusReason
+		cause  string
+		denied bool
+	}{
+		{422, metav1.StatusReasonInvalid, prefix + "failed expression: oldObject.spec == object.spec", true},
+		{403, metav1.StatusReasonForbidden, "ValidatingAdmissionPolicy 'guard' denied request: restricted", true},
+		{413, metav1.StatusReasonRequestEntityTooLarge, prefix + "policy limit", true},
+		{422, metav1.StatusReasonInvalid, prefix + "failed to configure binding: waiting for parameters", false},
+		{422, metav1.StatusReasonInvalid, prefix + "expression 'x' resulted in error: unavailable", false},
+		{403, metav1.StatusReasonForbidden, "user cannot patch persistentvolumeclaims", false},
+		{422, metav1.StatusReasonInvalid, "invalid patch", false},
+		{500, metav1.StatusReasonInternalError, prefix + "error", false},
+	} {
+		status := metav1.Status{Code: tc.code, Reason: tc.reason, Message: "PVC update denied",
+			Details: &metav1.StatusDetails{Causes: []metav1.StatusCause{{Message: tc.cause}}}}
+		require.Equal(t, tc.denied, guestWebhookDenied(&apierrors.StatusError{ErrStatus: status}), tc.cause)
+		status.Details = nil
+		status.Message = "persistentvolumeclaims is forbidden: " + tc.cause
+		require.Equal(t, tc.denied, guestWebhookDenied(&apierrors.StatusError{ErrStatus: status}), tc.cause)
+	}
+}
+
+func TestGuestPolicySyncAlreadyTargeted(t *testing.T) {
+	for _, name := range []string{"settled", "opted out", "old failure"} {
+		t.Run(name, func(t *testing.T) {
+			f := newGuestPolicySyncFixture(t)
+			pvc := f.pvc
+			pvc.Spec.VolumeAttributesClassName = ptr.To(policySyncTestGuestVAC)
+			pvc.Status.CurrentVolumeAttributesClassName = ptr.To(policySyncTestGuestVAC)
+			switch name {
+			case "opted out":
+				pvc.Annotations[common.AnnPolicySyncOptOut] = "disabled"
+			case "old failure":
+				pvc.Status.CurrentVolumeAttributesClassName = ptr.To(policySyncTestOldVAC)
+				pvc.Status.ModifyVolumeStatus = &corev1.ModifyVolumeStatus{
+					Status:                          corev1.PersistentVolumeClaimModifyVolumeInfeasible,
+					TargetVolumeAttributesClassName: policySyncTestGuestVAC}
+				pvc.Status.Conditions = []corev1.PersistentVolumeClaimCondition{{
+					Type: corev1.PersistentVolumeClaimVolumeModifyVolumeError, Status: corev1.ConditionTrue,
+					LastTransitionTime: metav1.NewTime(f.live(t).Status.GuestRequestedTime.Add(-time.Second)),
+					Message: `admission webhook "validate-quota-on-update.k8s.io" ` +
+						"denied the request: insufficient storage quota"}}
+			}
+			f.updatePVC(t, pvc)
+			require.NoError(t, f.w.reconcile(t.Context(), f.key))
+			g := f.live(t).Status.Guest
+			switch name {
+			case "settled":
+				require.Equal(t, policy.GuestSyncPhaseApplied, g.Phase)
+			case "opted out":
+				require.Equal(t, policy.ReasonGuestOptedOut, string(g.Reason))
+			case "old failure":
+				require.Equal(t, policy.ReasonInfeasible, string(g.Reason))
+			}
+			require.Zero(t, countPolicySyncPVCPatches(f.guest.Actions()))
+		})
+	}
+}
+
+func TestGuestPolicySyncItemVersionChangesDuringPreflight(t *testing.T) {
+	f := newGuestPolicySyncFixture(t)
+	f.guest.PrependReactor("get", "volumeattributesclasses", func(a clienttesting.Action) (bool, runtime.Object, error) {
+		if a.(clienttesting.GetAction).GetName() == policySyncTestGuestVAC {
+			item := f.live(t)
+			item.Status.Message = "another update"
+			require.NoError(t, f.cns.Update(t.Context(), item))
+		}
+		return false, nil, nil
+	})
+	require.ErrorContains(t, f.w.reconcile(t.Context(), f.key), "item changed during guest preflight")
+	require.Zero(t, countPolicySyncPVCPatches(f.guest.Actions()))
+	require.Equal(t, policy.GuestSyncPhasePrepared, f.live(t).Status.Guest.Phase)
 }

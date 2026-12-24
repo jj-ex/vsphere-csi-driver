@@ -19,6 +19,7 @@ package syncer
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -45,6 +46,7 @@ import (
 	apis "sigs.k8s.io/vsphere-csi-driver/v3/pkg/apis/cnsoperator"
 	policy "sigs.k8s.io/vsphere-csi-driver/v3/pkg/apis/cnsoperator/cnsvolumepolicysync/v1alpha1"
 	cnsconfig "sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/config"
+	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/prometheus"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/runtimeconfig"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/csi/service/common"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/csi/service/logger"
@@ -64,6 +66,7 @@ type guestItemKey struct {
 
 type guestPolicySyncWatcher struct {
 	guest, supervisor                  clientset.Interface
+	patchPVC                           guestPVCPatcher
 	items                              client.WithWatch
 	namespace, clusterName, clusterUID string
 
@@ -71,6 +74,10 @@ type guestPolicySyncWatcher struct {
 	guestPVs               corelisters.PersistentVolumeLister
 	queue                  workqueue.TypedRateLimitingInterface[guestItemKey]
 	recorder               record.EventRecorder
+
+	// A watch notification can bypass a delayed queue entry. Keep the
+	// server's Retry-After bound until this generation next processes the key.
+	retryAfter sync.Map // guestItemKey -> time.Time
 
 	pvLists         guestPolicySyncLists[guestPolicySyncPVMatch]
 	attachmentLists guestPolicySyncLists[bool]
@@ -107,8 +114,10 @@ func startGuestPolicySync(ctx context.Context, stop <-chan struct{}, policySync,
 // join the previous generation before starting workers with the new identity.
 func runGuestPolicySync(ctx context.Context, syncer *metadataSyncInformer,
 	discover func(context.Context, clientset.Interface) (bool, error),
-	readNamespace func(context.Context) (string, error), retry time.Duration) {
+	readNamespace func(context.Context) (string, error), patch guestPVCPatcher, retry time.Duration) {
 	log := logger.GetLogger(ctx)
+	lastFailure := ""
+	delay := retry
 	for ctx.Err() == nil {
 		probe, cancel := context.WithTimeout(ctx, guestPolicySyncDeadline)
 		served, err := discover(probe, syncer.guestClient)
@@ -118,20 +127,28 @@ func runGuestPolicySync(ctx context.Context, syncer *metadataSyncInformer,
 			var runCtx context.Context
 			watcher, runCtx, cancel, err = newGuestPolicySyncWatcher(ctx, syncer, readNamespace)
 			if err == nil {
+				watcher.patchPVC = patch
 				err = watcher.run(runCtx, syncer.k8sInformerManager)
 				cancel()
 				if err == nil {
+					lastFailure = ""
+					delay = min(time.Second, retry)
 					continue
 				}
 			}
 		}
-		if err != nil {
+		if err == nil {
+			err = errors.New("guest storage.k8s.io/v1 VolumeAttributesClass API is not served")
+		}
+		if ctx.Err() == nil && lastFailure != err.Error() {
+			lastFailure = err.Error()
 			log.Warnf("Guest policy sync unavailable, will retry: %v", err)
 		}
 		select {
 		case <-ctx.Done():
 			return
-		case <-time.After(retry):
+		case <-time.After(delay):
+			delay = min(2*delay, retry)
 		}
 	}
 }
@@ -159,6 +176,8 @@ func (syncer *metadataSyncInformer) replaceGuestSupervisorClients(cfg *cnsconfig
 	supervisor clientset.Interface, cns client.Client) {
 	if syncer.guestPolicySyncCancel != nil {
 		syncer.guestPolicySyncCancel()
+		syncer.guestPolicySyncCancel = nil
+		syncer.guestPolicySyncNamespace = ""
 	}
 	syncer.configInfo.SetCfg(cfg)
 	syncer.supervisorClient = supervisor
@@ -181,6 +200,7 @@ func newGuestPolicySyncWatcher(ctx context.Context, syncer *metadataSyncInformer
 	}
 	runCtx, cancel := context.WithCancel(ctx)
 	syncer.guestPolicySyncCancel = cancel
+	syncer.guestPolicySyncNamespace = namespace
 	return &guestPolicySyncWatcher{
 		guest: syncer.guestClient, supervisor: syncer.supervisorClient, items: items,
 		namespace: namespace, clusterName: cfg.TanzuKubernetesClusterName,
@@ -217,7 +237,10 @@ func (w *guestPolicySyncWatcher) active(item *policy.CnsVolumePolicySyncItem) bo
 }
 
 func (w *guestPolicySyncWatcher) itemInformer() (cache.SharedIndexInformer, error) {
-	selector := labels.SelectorFromSet(labels.Set{policy.LabelGuestCluster: w.clusterName})
+	selector, err := labels.ValidatedSelectorFromSet(labels.Set{policy.LabelGuestCluster: w.clusterName})
+	if err != nil {
+		return nil, fmt.Errorf("invalid guest cluster selector: %w", err)
+	}
 	options := func(o metav1.ListOptions) *client.ListOptions {
 		return &client.ListOptions{Namespace: w.namespace, LabelSelector: selector, Raw: &o,
 			Limit: o.Limit, Continue: o.Continue}
@@ -231,8 +254,8 @@ func (w *guestPolicySyncWatcher) itemInformer() (cache.SharedIndexInformer, erro
 		},
 		WatchFuncWithContext: func(ctx context.Context, o metav1.ListOptions) (watch.Interface, error) {
 			stream, err := w.items.Watch(ctx, &policy.CnsVolumePolicySyncItemList{}, options(o))
-			if err == nil {
-				unavailable.Store(false)
+			if err == nil && unavailable.Swap(false) {
+				logger.GetLogger(ctx).Info("Guest policy sync item watch recovered")
 			}
 			return stream, err
 		},
@@ -250,7 +273,7 @@ func (w *guestPolicySyncWatcher) itemInformer() (cache.SharedIndexInformer, erro
 	if err := informer.SetTransform(k8s.TransformStripManagedFields); err != nil {
 		return nil, err
 	}
-	err := informer.SetWatchErrorHandlerWithContext(func(ctx context.Context, _ *cache.Reflector, err error) {
+	err = informer.SetWatchErrorHandlerWithContext(func(ctx context.Context, _ *cache.Reflector, err error) {
 		if !unavailable.Swap(true) {
 			logger.GetLogger(ctx).Warnf("Guest policy sync item watch unavailable: %v", err)
 		}
@@ -365,15 +388,68 @@ func (w *guestPolicySyncWatcher) processNext(ctx context.Context) bool {
 	if ctx.Err() != nil {
 		return false
 	}
-	requestCtx, cancel := context.WithTimeout(ctx, guestPolicySyncDeadline)
-	defer cancel()
-	if err := w.reconcile(requestCtx, key); err != nil && ctx.Err() == nil {
-		if w.queue.NumRequeues(key) == 0 {
-			logger.GetLogger(ctx).Warnf("Guest policy sync for %s: %v", key.ObjectKey, err)
+	if until, ok := w.retryAfter.Load(key); ok {
+		if delay := time.Until(until.(time.Time)); delay > 0 {
+			w.queue.AddAfter(key, delay)
+			return true
 		}
-		w.queue.AddRateLimited(key)
-	} else {
-		w.queue.Forget(key)
+		w.retryAfter.Delete(key)
 	}
+	retries := w.queue.NumRequeues(key)
+	err := w.reconcile(ctx, key)
+	if err == nil || ctx.Err() != nil {
+		w.queue.Forget(key)
+		if retries > 0 && ctx.Err() == nil {
+			logger.GetLogger(ctx).Infof("Guest policy sync retry complete for %s (attempts: %d)",
+				key.ObjectKey, retries)
+		}
+		return true
+	}
+	if seconds, ok := apierrors.SuggestsClientDelay(err); ok && seconds > 0 {
+		w.retryAfter.Store(key, time.Now().Add(time.Duration(seconds)*time.Second))
+	}
+	// Warn initially and at exponentially spaced intervals during a persistent outage.
+	if retries == 0 || (retries >= 8 && retries&(retries-1) == 0) {
+		logger.GetLogger(ctx).Warnf("Guest policy sync for %s after %d retries: %v", key.ObjectKey, retries, err)
+	}
+	recordGuestPolicySyncRetry(err)
+	w.queue.AddRateLimited(key)
 	return true
+}
+
+func recordGuestPolicySyncRetry(err error) {
+	stage := "reconcile"
+	if step, ok := errors.AsType[*guestStepError](err); ok {
+		stage = step.operation
+	}
+	category := "other"
+	switch {
+	case apierrors.IsForbidden(err), apierrors.IsUnauthorized(err):
+		category = "access"
+	case apierrors.IsConflict(err):
+		category = "conflict"
+	case apierrors.IsTooManyRequests(err):
+		category = "throttled"
+	case apierrors.IsTimeout(err), errors.Is(err, context.DeadlineExceeded):
+		category = "timeout"
+	case apierrors.IsInvalid(err), apierrors.IsBadRequest(err):
+		category = "invalid"
+	}
+	prometheus.GuestPolicySyncRetries.WithLabelValues(stage, category).Inc()
+}
+
+type guestStepError struct {
+	operation string
+	err       error
+}
+
+func (e *guestStepError) Error() string { return e.operation + ": " + e.err.Error() }
+func (e *guestStepError) Unwrap() error { return e.err }
+
+// Operation names must be fixed strings because they are also metric labels.
+func guestStep(operation string, err error) error {
+	if err == nil {
+		return nil
+	}
+	return &guestStepError{operation, err}
 }

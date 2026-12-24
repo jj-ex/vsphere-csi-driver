@@ -141,7 +141,9 @@ type metadataSyncInformer struct {
 	coCommonInterface commonco.COCommonInterface
 
 	// Cancel the current guest watcher under runtimeconfig.LockReload when replacing clients.
-	guestPolicySyncCancel context.CancelFunc
+	guestPolicySyncCancel    context.CancelFunc
+	guestPolicySyncNamespace string
+	guestConnection          guestSupervisorConnection
 	// fileVolumeClient is a controller-runtime client for reading FileVolume CRs
 	// (fvs.vcf.broadcom.com/v1alpha1). Initialized only when IsVsanFileVolumeServiceEnabled
 	// is true; nil otherwise.

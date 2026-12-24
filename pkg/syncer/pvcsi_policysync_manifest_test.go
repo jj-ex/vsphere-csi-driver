@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"errors"
 	"io"
+	"os"
 	"path/filepath"
 	"testing"
 	"text/template"
@@ -28,15 +29,26 @@ import (
 	"github.com/stretchr/testify/require"
 	rbacv1 "k8s.io/api/rbac/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/version"
 	"k8s.io/apimachinery/pkg/util/yaml"
 
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/csi/service/common"
 )
 
 func TestGuestPolicySyncManifest(t *testing.T) {
-	for _, version := range []string{"1.34", "1.35", "1.36", "1.37", "1.38"} {
-		t.Run(version, func(t *testing.T) {
-			path := filepath.Join("..", "..", "manifests", "guestcluster", version, "pvcsi.yaml")
+	root := filepath.Join("..", "..", "manifests", "guestcluster")
+	entries, err := os.ReadDir(root)
+	require.NoError(t, err)
+	minimum := version.MustParseGeneric("1.34")
+	tested := 0
+	for _, entry := range entries {
+		v, err := version.ParseGeneric(entry.Name())
+		if !entry.IsDir() || err != nil || v.LessThan(minimum) {
+			continue
+		}
+		tested++
+		t.Run(entry.Name(), func(t *testing.T) {
+			path := filepath.Join(root, entry.Name(), "pvcsi.yaml")
 			tmpl, err := template.New("pvcsi.yaml").Option("missingkey=error").ParseFiles(path)
 			require.NoError(t, err)
 			var rendered bytes.Buffer
@@ -94,4 +106,5 @@ func TestGuestPolicySyncManifest(t *testing.T) {
 			assert.True(t, foundFeatureSwitch, "guest policy sync is explicitly disabled by default")
 		})
 	}
+	require.Positive(t, tested)
 }

@@ -267,7 +267,7 @@ func (h *CSISupervisorWebhook) Handle(ctx context.Context, req admission.Request
 	if (req.Resource.Group == cnsoperatorapis.GroupName &&
 		req.Resource.Resource == cnsoperatorapis.CnsVolumePolicySyncItemPlural) ||
 		(req.Kind.Group == cnsoperatorapis.GroupName && req.Kind.Kind == policySyncItemKind) {
-		return h.validatePolicySyncItem(ctx, req)
+		return ValidatePolicySyncItem(ctx, h.apiReader, req)
 	}
 
 	resp = admission.Allowed("")
