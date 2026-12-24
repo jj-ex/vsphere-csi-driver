@@ -44,6 +44,7 @@ import (
 	policy "sigs.k8s.io/vsphere-csi-driver/v3/pkg/apis/cnsoperator/cnsvolumepolicysync/v1alpha1"
 	crdconfig "sigs.k8s.io/vsphere-csi-driver/v3/pkg/apis/cnsoperator/config"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/csi/service/common"
+	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/syncer/internal/policysynctest"
 )
 
 const policyWebhookUser = "system:serviceaccount:vmware-system-csi:vsphere-csi-webhook"
@@ -117,15 +118,11 @@ func TestPolicySyncAPIServer(t *testing.T) {
 		t.Skip("set KUBEBUILDER_ASSETS to run with a local kube-apiserver and etcd")
 	}
 	setPolicyTestFeatureGates(t)
-	manifests := supervisorManifests(t)
-	m := readPolicyManifest(t, manifests[len(manifests)-1])
 	const crdDir = "../../apis/cnsoperator/config/"
 	env := &envtest.Environment{
 		BinaryAssetsDirectory: bin, UseExistingCluster: new(bool), ErrorIfCRDPathMissing: true,
 		WebhookInstallOptions: envtest.WebhookInstallOptions{
-			LocalServingHost:   "127.0.0.1",
-			ValidatingWebhooks: []*admissionregistrationv1.ValidatingWebhookConfiguration{&m.config},
-			MutatingWebhooks:   []*admissionregistrationv1.MutatingWebhookConfiguration{&m.mutation},
+			LocalServingHost: "127.0.0.1",
 		},
 		CRDDirectoryPaths: []string{
 			crdDir + crdconfig.EmbedCnsVolumePolicySyncCRFileName,
@@ -135,6 +132,12 @@ func TestPolicySyncAPIServer(t *testing.T) {
 	cfg, err := env.Start()
 	require.NoError(t, err)
 	t.Cleanup(func() { assert.NoError(t, env.Stop()) })
+	m := readPolicyManifest(t, policysynctest.ServerManifest(t, cfg, "../../.."))
+	opts := &env.WebhookInstallOptions
+	opts.ValidatingWebhooks = []*admissionregistrationv1.ValidatingWebhookConfiguration{&m.config}
+	opts.MutatingWebhooks = []*admissionregistrationv1.MutatingWebhookConfiguration{&m.mutation}
+	require.NoError(t, opts.ModifyWebhookDefinitions())
+	require.NoError(t, opts.Install(cfg))
 	ctx := t.Context()
 	scheme, err := supervisorWebhookScheme(false)
 	require.NoError(t, err)
@@ -206,6 +209,17 @@ func TestPolicySyncAPIServer(t *testing.T) {
 	require.NotEqual(t, item.ManagedFields, prepared.ManagedFields)
 	checkPolicyPatchFormats(t, owner, prepared)
 
+	// A request missing the Supervisor tracking label cannot authorize preparation.
+	unindexed := policyItem(sweep)
+	unindexed.Spec.PVCUID = "unindexed"
+	unindexed.Name = policy.ItemName(unindexed.Spec.SyncUID, unindexed.Spec.PVCUID)
+	delete(unindexed.Labels, policy.LabelSyncUID)
+	require.NoError(t, admin.Create(ctx, unindexed))
+	unindexedNext := unindexed.DeepCopy()
+	unindexedNext.Status.Guest = policyGuest(policy.GuestSyncPhasePrepared)
+	require.ErrorContains(t, patch(owner, unindexed, unindexedNext), "labels do not match")
+	require.NoError(t, admin.Delete(ctx, unindexed))
+
 	// InProgress is observation only, even if a malformed controller update
 	// put the item in this state before Applied.
 	inProgress := prepared.DeepCopy()
@@ -242,6 +256,9 @@ func TestPolicySyncAPIServer(t *testing.T) {
 	require.NoError(t, controller.Update(ctx, tracking))
 	failed := tracking.DeepCopy()
 	failed.Status.Guest = policyGuest(policy.GuestSyncPhaseFailed)
+	preflight := failed.DeepCopy()
+	preflight.Status.Guest.Reason = policy.ReasonGuestOptedOut
+	require.ErrorContains(t, patch(owner, tracking, preflight), "invalid status.guest transition")
 	require.NoError(t, patch(owner, tracking, failed))
 	require.Equal(t, policy.GuestSyncPhaseFailed, failed.Status.Guest.Phase)
 

@@ -25,7 +25,9 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	admissionv1 "k8s.io/api/admissionregistration/v1"
 	corev1 "k8s.io/api/core/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
 	apiextensionsclient "k8s.io/apiextensions-api/pkg/client/clientset/clientset"
 	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -34,6 +36,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	clientset "k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/rest"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -48,6 +51,7 @@ import (
 	crdconfig "sigs.k8s.io/vsphere-csi-driver/v3/pkg/apis/cnsoperator/config"
 	k8s "sigs.k8s.io/vsphere-csi-driver/v3/pkg/kubernetes"
 	cnsoperatortypes "sigs.k8s.io/vsphere-csi-driver/v3/pkg/syncer/cnsoperator/types"
+	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/syncer/internal/policysynctest"
 )
 
 func TestPolicySyncAPIServer(t *testing.T) {
@@ -186,6 +190,8 @@ func TestPolicySyncAPIServer(t *testing.T) {
 	})
 
 	awaiting := retirementItem(sweep, "awaiting", policysyncv1alpha1.VolumeSyncStateAwaitingGuest)
+	awaiting.Name = policysyncv1alpha1.ItemName(awaiting.Spec.SyncUID, awaiting.Spec.PVCUID)
+	awaiting.Labels[policysyncv1alpha1.LabelGuestCluster] = "guest"
 	awaiting.Spec.GuestCluster, awaiting.Spec.GuestClusterID = "guest", "cluster-uid"
 	awaiting.Spec.GuestPVCUID = "guest-pvc-uid"
 	awaiting.Spec.TargetVAC = "supervisor-vac-b"
@@ -360,9 +366,11 @@ func TestPolicySyncAPIServer(t *testing.T) {
 		testForegroundItemDeletion(t, api, clients)
 	})
 
-	t.Run("orphan propagation removes ownership before retirement", func(t *testing.T) {
+	createUnlabeledRequest := func(t *testing.T, name string) (*policysyncv1alpha1.CnsVolumePolicySync,
+		*policysyncv1alpha1.CnsVolumePolicySyncItem) {
+		t.Helper()
 		parent := &policysyncv1alpha1.CnsVolumePolicySync{
-			ObjectMeta: metav1.ObjectMeta{Name: "orphan", Finalizers: sweep.Finalizers},
+			ObjectMeta: metav1.ObjectMeta{Name: name, Finalizers: sweep.Finalizers},
 			Spec:       sweep.Spec,
 		}
 		require.NoError(t, api.Create(ctx, parent))
@@ -375,6 +383,31 @@ func TestPolicySyncAPIServer(t *testing.T) {
 		item.OwnerReferences = nil
 		require.NoError(t, controllerutil.SetControllerReference(parent, item, scheme))
 		require.NoError(t, api.Create(ctx, item))
+		// Previously stored requests may have lost their sweep index label.
+		delete(item.Labels, policysyncv1alpha1.LabelSyncUID)
+		require.NoError(t, api.Update(ctx, item))
+		return parent, item
+	}
+
+	t.Run("label loss alone triggers abort and retires the prepared request", func(t *testing.T) {
+		parent, item := createUnlabeledRequest(t, "missing-label")
+		key := client.ObjectKeyFromObject(parent)
+		r := &Reconciler{client: api, apiReader: api}
+		_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: key})
+		require.NoError(t, err)
+		require.NoError(t, api.Get(ctx, key, parent))
+		require.Equal(t, policysyncv1alpha1.SyncPhaseFailed, parent.Status.Phase)
+		assert.Equal(t, policysyncv1alpha1.SyncSummary{Scanned: 1, Unresolved: 1}, parent.Status.Summary)
+		require.Len(t, parent.Status.GuestClusters, 1)
+		assert.EqualValues(t, 1, parent.Status.GuestClusters[0].Unresolved)
+		require.NoError(t, api.Get(ctx, client.ObjectKeyFromObject(item), item))
+		assert.Equal(t, policysyncv1alpha1.VolumeSyncStateUnresolved, item.Status.State)
+		assert.Equal(t, policysyncv1alpha1.ReasonSweepAborted, item.Status.Reason)
+		assert.True(t, equality.Semantic.DeepEqual(&prepared, item.Status.Guest))
+	})
+
+	t.Run("orphan propagation removes ownership before retirement", func(t *testing.T) {
+		parent, item := createUnlabeledRequest(t, "orphan")
 		require.NoError(t, api.Delete(ctx, parent, client.PropagationPolicy(metav1.DeletePropagationOrphan)))
 
 		// envtest has no garbage collector. Simulate its two writes before the CSI worker runs.
@@ -396,8 +429,15 @@ func TestPolicySyncAPIServer(t *testing.T) {
 		assert.True(t, equality.Semantic.DeepEqual(&prepared, item.Status.Guest))
 	})
 
-	t.Run("deletion event retires request and removes finalizer", func(t *testing.T) {
-		mgr, err := ctrl.NewManager(cfg, ctrl.Options{Scheme: scheme, Metrics: server.Options{BindAddress: "0"}})
+	t.Run("deletion retires request and removes finalizer during webhook outage", func(t *testing.T) {
+		// Use the actual controller binding and an unreachable admission endpoint.
+		// Confirm a non-exempt write is blocked before triggering deletion.
+		controllerCfg := installPolicySyncOutage(t, env)
+		require.Eventually(t, func() bool {
+			err := api.Update(ctx, stored.DeepCopy(), client.DryRunAll)
+			return err != nil && strings.Contains(err.Error(), "failed calling webhook")
+		}, 10*time.Second, 100*time.Millisecond)
+		mgr, err := ctrl.NewManager(controllerCfg, ctrl.Options{Scheme: scheme, Metrics: server.Options{BindAddress: "0"}})
 		require.NoError(t, err)
 		r := &Reconciler{client: mgr.GetClient(), apiReader: mgr.GetAPIReader()}
 		key := client.ObjectKeyFromObject(sweep)
@@ -449,4 +489,32 @@ func startPolicySyncTestManager(t *testing.T, mgr ctrl.Manager) {
 		cancel()
 		assert.NoError(t, <-done)
 	})
+}
+
+// installPolicySyncOutage installs the shipped validating rules without
+// starting a server on envtest's loopback webhook port.
+func installPolicySyncOutage(t *testing.T, env *envtest.Environment) *rest.Config {
+	t.Helper()
+	var config admissionv1.ValidatingWebhookConfiguration
+	var role rbacv1.ClusterRole
+	var binding rbacv1.ClusterRoleBinding
+	path := policysynctest.ServerManifest(t, env.Config, "../../../../..")
+	policysynctest.Read(t, path, map[string]any{
+		"ValidatingWebhookConfiguration/vmware-system-csi-validating-webhook-configuration": &config,
+		"ClusterRole/vsphere-csi-controller-role":                                           &role,
+		"ClusterRoleBinding/vsphere-csi-controller-binding":                                 &binding,
+	})
+	admin, err := client.New(env.Config, client.Options{})
+	require.NoError(t, err)
+	require.NoError(t, admin.Create(t.Context(), &role))
+	require.NoError(t, admin.Create(t.Context(), &binding))
+	opts := &env.WebhookInstallOptions
+	opts.ValidatingWebhooks = []*admissionv1.ValidatingWebhookConfiguration{&config}
+	require.NoError(t, opts.ModifyWebhookDefinitions())
+	require.NoError(t, opts.Install(env.Config))
+	require.Len(t, binding.Subjects, 1)
+	account := binding.Subjects[0]
+	cfg := rest.CopyConfig(env.Config)
+	cfg.Impersonate.UserName = "system:serviceaccount:" + account.Namespace + ":" + account.Name
+	return cfg
 }

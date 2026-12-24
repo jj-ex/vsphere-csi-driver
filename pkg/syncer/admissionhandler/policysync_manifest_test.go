@@ -17,7 +17,6 @@ limitations under the License.
 package admissionhandler
 
 import (
-	"os"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -28,10 +27,9 @@ import (
 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
 	appsv1 "k8s.io/api/apps/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"sigs.k8s.io/yaml"
 
 	apis "sigs.k8s.io/vsphere-csi-driver/v3/pkg/apis/cnsoperator"
+	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/syncer/internal/policysynctest"
 )
 
 type policyManifest struct {
@@ -48,8 +46,6 @@ type policyManifest struct {
 
 func readPolicyManifest(t *testing.T, manifest string) policyManifest {
 	t.Helper()
-	raw, err := os.ReadFile(manifest)
-	require.NoError(t, err)
 	var m policyManifest
 	objects := map[string]any{
 		"ValidatingWebhookConfiguration/vmware-system-csi-validating-webhook-configuration": &m.config,
@@ -62,18 +58,7 @@ func readPolicyManifest(t *testing.T, manifest string) policyManifest {
 		"Deployment/vsphere-csi-controller":                                                 &m.controller,
 		"Deployment/vsphere-csi-webhook":                                                    &m.webhook,
 	}
-	for _, doc := range yamlDocumentSeparator.Split(string(raw), -1) {
-		var meta metav1.PartialObjectMetadata
-		require.NoError(t, yaml.Unmarshal([]byte(doc), &meta))
-		key := meta.Kind + "/" + meta.Name
-		if dest, ok := objects[key]; ok {
-			require.NoError(t, yaml.Unmarshal([]byte(doc), dest), key)
-			delete(objects, key)
-		}
-	}
-	for key := range objects {
-		t.Fatalf("missing %s in %s", key, manifest)
-	}
+	policysynctest.Read(t, manifest, objects)
 	return m
 }
 

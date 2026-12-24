@@ -41,6 +41,7 @@ import (
 
 	apis "sigs.k8s.io/vsphere-csi-driver/v3/pkg/apis/cnsoperator"
 	policy "sigs.k8s.io/vsphere-csi-driver/v3/pkg/apis/cnsoperator/cnsvolumepolicysync/v1alpha1"
+	cnsoperatortypes "sigs.k8s.io/vsphere-csi-driver/v3/pkg/syncer/cnsoperator/types"
 )
 
 const (
@@ -50,8 +51,10 @@ const (
 
 func policySweep() *policy.CnsVolumePolicySync {
 	return &policy.CnsVolumePolicySync{
-		ObjectMeta: metav1.ObjectMeta{Name: "sweep", UID: "sweep-uid", Finalizers: []string{"cns.vmware.com/test"}},
-		Spec:       policy.CnsVolumePolicySyncSpec{AllVolumes: true},
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "sweep", UID: "sweep-uid", Finalizers: []string{cnsoperatortypes.CNSVolumePolicySyncFinalizer},
+		},
+		Spec: policy.CnsVolumePolicySyncSpec{AllVolumes: true},
 		Status: policy.CnsVolumePolicySyncStatus{
 			Phase: policy.SyncPhaseModifying,
 			Conditions: []metav1.Condition{{
@@ -69,7 +72,10 @@ func policyItem(sweep *policy.CnsVolumePolicySync) *policy.CnsVolumePolicySyncIt
 		ObjectMeta: metav1.ObjectMeta{
 			Name: policy.ItemName(string(sweep.UID), "claim-uid"), Namespace: "team-a",
 			OwnerReferences: []metav1.OwnerReference{*owner},
-			Labels:          map[string]string{policy.LabelGuestCluster: "prod", policy.LabelState: "AwaitingGuest"},
+			Labels: map[string]string{
+				policy.LabelSync: sweep.Name, policy.LabelSyncUID: string(sweep.UID),
+				policy.LabelGuestCluster: "prod", policy.LabelState: "AwaitingGuest",
+			},
 		},
 		Spec: policy.CnsVolumePolicySyncItemSpec{
 			SyncName: sweep.Name, SyncUID: string(sweep.UID), PVCName: "claim", PVCUID: "claim-uid",
@@ -146,6 +152,7 @@ func TestPolicySyncGuestTransitions(t *testing.T) {
 				t.Run(fmt.Sprintf("%s/%s-to-%s", state, from, to), func(t *testing.T) {
 					old := policyItem(sweep)
 					old.Status.State, old.Status.Guest = state, policyGuest(from)
+					old.Labels[policy.LabelState] = string(state)
 					next := old.DeepCopy()
 					next.Status.Guest = policyGuest(to)
 					want := from == applied && to == failed
@@ -155,6 +162,7 @@ func TestPolicySyncGuestTransitions(t *testing.T) {
 					}
 					for user, allowed := range map[string]bool{
 						policyOwner: want, policyController: true,
+						"system:serviceaccount:team-a:other":       true,
 						"system:serviceaccount:team-a:other-pvcsi": false,
 						"system:serviceaccount:team-b:prod-pvcsi":  false,
 					} {
@@ -165,6 +173,25 @@ func TestPolicySyncGuestTransitions(t *testing.T) {
 			}
 		}
 	}
+}
+
+func TestPolicySyncGuestTransitionsIgnoreStateLabel(t *testing.T) {
+	sweep := policySweep()
+	h := policyWebhook(t, sweep)
+	old := policyItem(sweep)
+	delete(old.Labels, policy.LabelState)
+	prepared := old.DeepCopy()
+	prepared.Status.Guest = policyGuest(policy.GuestSyncPhasePrepared)
+	require.True(t, h.Handle(t.Context(), policyRequest(t, old, prepared, policyOwner)).Allowed)
+
+	prepared.Labels[policy.LabelState] = string(policy.VolumeSyncStatePlanned)
+	applied := prepared.DeepCopy()
+	applied.Status.Guest.Phase = policy.GuestSyncPhaseApplied
+	require.True(t, h.Handle(t.Context(), policyRequest(t, prepared, applied, policyOwner)).Allowed)
+
+	// Only the Supervisor may repair a stale label.
+	applied.Labels[policy.LabelState] = string(applied.Status.State)
+	require.False(t, h.Handle(t.Context(), policyRequest(t, prepared, applied, policyOwner)).Allowed)
 }
 
 func TestPolicySyncGuestPreconditions(t *testing.T) {
@@ -281,27 +308,31 @@ func TestPolicySyncRejectsInvalidAuthority(t *testing.T) {
 		return policyRequest(t, old, next, policyOwner)
 	}
 	for name, change := range map[string]func(*policy.CnsVolumePolicySyncItem){
-		"native":          func(i *policy.CnsVolumePolicySyncItem) { i.Spec.GuestCluster = "" },
-		"cluster ID":      func(i *policy.CnsVolumePolicySyncItem) { i.Spec.GuestClusterID = "" },
-		"claim UID":       func(i *policy.CnsVolumePolicySyncItem) { i.Spec.GuestPVCUID = "" },
-		"PVC name":        func(i *policy.CnsVolumePolicySyncItem) { i.Spec.PVCName = "" },
-		"PVC UID":         func(i *policy.CnsVolumePolicySyncItem) { i.Spec.PVCUID = "" },
-		"sync name":       func(i *policy.CnsVolumePolicySyncItem) { i.Spec.SyncName = "" },
-		"sync UID":        func(i *policy.CnsVolumePolicySyncItem) { i.Spec.SyncUID = "" },
-		"target":          func(i *policy.CnsVolumePolicySyncItem) { i.Spec.TargetVAC = "" },
-		"policy ID":       func(i *policy.CnsVolumePolicySyncItem) { i.Spec.ToStoragePolicyID = "" },
-		"native intent":   func(i *policy.CnsVolumePolicySyncItem) { i.Status.NativePatch = &policy.NativePatchStatus{} },
-		"item name":       func(i *policy.CnsVolumePolicySyncItem) { i.Name = "other" },
-		"deleting":        func(i *policy.CnsVolumePolicySyncItem) { i.DeletionTimestamp = &now },
-		"missing owner":   func(i *policy.CnsVolumePolicySyncItem) { i.OwnerReferences = nil },
-		"not controller":  func(i *policy.CnsVolumePolicySyncItem) { i.OwnerReferences[0].Controller = new(false) },
-		"owner UID":       func(i *policy.CnsVolumePolicySyncItem) { i.OwnerReferences[0].UID = "other" },
-		"owner kind":      func(i *policy.CnsVolumePolicySyncItem) { i.OwnerReferences[0].Kind = "Other" },
-		"owner version":   func(i *policy.CnsVolumePolicySyncItem) { i.OwnerReferences[0].APIVersion = "v1" },
-		"owner name":      func(i *policy.CnsVolumePolicySyncItem) { i.OwnerReferences[0].Name = "other" },
-		"planned":         func(i *policy.CnsVolumePolicySyncItem) { i.Status.State = policy.VolumeSyncStatePlanned },
-		"terminal":        func(i *policy.CnsVolumePolicySyncItem) { i.Status.State = policy.VolumeSyncStateSucceeded },
-		"missing request": func(i *policy.CnsVolumePolicySyncItem) { i.Status.GuestRequestedTime = nil },
+		"native":              func(i *policy.CnsVolumePolicySyncItem) { i.Spec.GuestCluster = "" },
+		"cluster ID":          func(i *policy.CnsVolumePolicySyncItem) { i.Spec.GuestClusterID = "" },
+		"claim UID":           func(i *policy.CnsVolumePolicySyncItem) { i.Spec.GuestPVCUID = "" },
+		"PVC name":            func(i *policy.CnsVolumePolicySyncItem) { i.Spec.PVCName = "" },
+		"PVC UID":             func(i *policy.CnsVolumePolicySyncItem) { i.Spec.PVCUID = "" },
+		"sync name":           func(i *policy.CnsVolumePolicySyncItem) { i.Spec.SyncName = "" },
+		"sync UID":            func(i *policy.CnsVolumePolicySyncItem) { i.Spec.SyncUID = "" },
+		"target":              func(i *policy.CnsVolumePolicySyncItem) { i.Spec.TargetVAC = "" },
+		"policy ID":           func(i *policy.CnsVolumePolicySyncItem) { i.Spec.ToStoragePolicyID = "" },
+		"native intent":       func(i *policy.CnsVolumePolicySyncItem) { i.Status.NativePatch = &policy.NativePatchStatus{} },
+		"item name":           func(i *policy.CnsVolumePolicySyncItem) { i.Name = "other" },
+		"deleting":            func(i *policy.CnsVolumePolicySyncItem) { i.DeletionTimestamp = &now },
+		"no UID label":        func(i *policy.CnsVolumePolicySyncItem) { delete(i.Labels, policy.LabelSyncUID) },
+		"wrong UID label":     func(i *policy.CnsVolumePolicySyncItem) { i.Labels[policy.LabelSyncUID] = "other" },
+		"no routing label":    func(i *policy.CnsVolumePolicySyncItem) { delete(i.Labels, policy.LabelGuestCluster) },
+		"wrong routing label": func(i *policy.CnsVolumePolicySyncItem) { i.Labels[policy.LabelGuestCluster] = "other" },
+		"missing owner":       func(i *policy.CnsVolumePolicySyncItem) { i.OwnerReferences = nil },
+		"not controller":      func(i *policy.CnsVolumePolicySyncItem) { i.OwnerReferences[0].Controller = new(false) },
+		"owner UID":           func(i *policy.CnsVolumePolicySyncItem) { i.OwnerReferences[0].UID = "other" },
+		"owner kind":          func(i *policy.CnsVolumePolicySyncItem) { i.OwnerReferences[0].Kind = "Other" },
+		"owner version":       func(i *policy.CnsVolumePolicySyncItem) { i.OwnerReferences[0].APIVersion = "v1" },
+		"owner name":          func(i *policy.CnsVolumePolicySyncItem) { i.OwnerReferences[0].Name = "other" },
+		"planned":             func(i *policy.CnsVolumePolicySyncItem) { i.Status.State = policy.VolumeSyncStatePlanned },
+		"terminal":            func(i *policy.CnsVolumePolicySyncItem) { i.Status.State = policy.VolumeSyncStateSucceeded },
+		"missing request":     func(i *policy.CnsVolumePolicySyncItem) { i.Status.GuestRequestedTime = nil },
 	} {
 		old := policyItem(sweep)
 		change(old)
@@ -309,12 +340,13 @@ func TestPolicySyncRejectsInvalidAuthority(t *testing.T) {
 	}
 	req := request(policyItem(sweep))
 	for name, change := range map[string]func(*policy.CnsVolumePolicySync){
-		"recreated":  func(s *policy.CnsVolumePolicySync) { s.UID = "other" },
-		"deleting":   func(s *policy.CnsVolumePolicySync) { s.DeletionTimestamp = &now },
-		"dry run":    func(s *policy.CnsVolumePolicySync) { s.Spec.DryRun = true },
-		"terminal":   func(s *policy.CnsVolumePolicySync) { s.Status.Phase = policy.SyncPhaseCompleted },
-		"incomplete": func(s *policy.CnsVolumePolicySync) { s.Status.Conditions = nil },
-		"scanning":   func(s *policy.CnsVolumePolicySync) { s.Status.Phase = policy.SyncPhaseScanning },
+		"missing cleanup finalizer": func(s *policy.CnsVolumePolicySync) { s.Finalizers = []string{"cns.vmware.com/other"} },
+		"recreated":                 func(s *policy.CnsVolumePolicySync) { s.UID = "other" },
+		"deleting":                  func(s *policy.CnsVolumePolicySync) { s.DeletionTimestamp = &now },
+		"dry run":                   func(s *policy.CnsVolumePolicySync) { s.Spec.DryRun = true },
+		"terminal":                  func(s *policy.CnsVolumePolicySync) { s.Status.Phase = policy.SyncPhaseCompleted },
+		"incomplete":                func(s *policy.CnsVolumePolicySync) { s.Status.Conditions = nil },
+		"scanning":                  func(s *policy.CnsVolumePolicySync) { s.Status.Phase = policy.SyncPhaseScanning },
 		"scan false": func(s *policy.CnsVolumePolicySync) {
 			s.Status.Conditions[0].Status = metav1.ConditionFalse
 		},
@@ -466,4 +498,16 @@ func TestPolicySyncConcurrentParentReads(t *testing.T) {
 		})
 	}
 	t.Cleanup(func() { require.EqualValues(t, 2, reads.Load()) })
+}
+
+func TestPolicySyncAfterAppliedReasons(t *testing.T) {
+	for _, state := range []policy.VolumeSyncState{policy.VolumeSyncStateAwaitingGuest, policy.VolumeSyncStateInProgress} {
+		status := policy.CnsVolumePolicySyncItemStatus{State: state, Guest: policyGuest(policy.GuestSyncPhaseApplied)}
+		for _, reason := range policy.GuestFailureReasons {
+			next := policyGuest(policy.GuestSyncPhaseFailed)
+			next.Reason = policy.GuestFailureReason(reason)
+			want := reason == policy.ReasonInfeasible || reason == policy.ReasonQuotaExceeded
+			require.Equal(t, want, validGuestTransition(status, next), "%s/%s", state, reason)
+		}
+	}
 }

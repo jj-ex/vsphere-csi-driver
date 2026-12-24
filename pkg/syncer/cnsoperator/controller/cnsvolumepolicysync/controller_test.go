@@ -203,6 +203,9 @@ func newTestHarness(
 	ctrlClient := fake.NewClientBuilder().
 		WithScheme(scheme).
 		WithObjects(allCtrlObjs...).
+		WithIndex(&policysyncv1alpha1.CnsVolumePolicySyncItem{}, "spec.syncUID", func(obj client.Object) []string {
+			return []string{obj.(*policysyncv1alpha1.CnsVolumePolicySyncItem).Spec.SyncUID}
+		}).
 		WithStatusSubresource(&policysyncv1alpha1.CnsVolumePolicySync{}).
 		Build()
 

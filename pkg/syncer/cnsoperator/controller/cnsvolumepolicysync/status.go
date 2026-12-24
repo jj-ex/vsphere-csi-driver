@@ -48,16 +48,38 @@ const (
 	eventReasonUnmatchedVolumeIDs  = "UnmatchedVolumeIDs"
 )
 
-// listItemsForSync lists all items belonging to syncCR by LabelSyncUID (never LabelSync, so a
-// recreated sweep with the same name never adopts items from a deleting predecessor).
-// Use limit zero with the manager cache. Only a live reader supports pagination.
+// listItemsForSync uses the tracking label for scanning and normal reconciliation.
 func listItemsForSync(
 	ctx context.Context,
 	reader client.Reader,
 	syncCR *policysyncv1alpha1.CnsVolumePolicySync,
 	limit client.Limit,
 ) ([]policysyncv1alpha1.CnsVolumePolicySyncItem, error) {
-	selector := client.MatchingLabels{policysyncv1alpha1.LabelSyncUID: string(syncCR.UID)}
+	return listSelectedItemsForSync(ctx, reader, syncCR, limit,
+		client.MatchingLabels{policysyncv1alpha1.LabelSyncUID: string(syncCR.UID)})
+}
+
+// Both retirement passes must find prepared requests even after label loss.
+// Only the deleting sweep's finalizer also retires items pending deletion.
+func (r *Reconciler) listItemsForRetirement(
+	ctx context.Context, syncCR *policysyncv1alpha1.CnsVolumePolicySync,
+) ([]policysyncv1alpha1.CnsVolumePolicySyncItem, error) {
+	items, err := listSelectedItemsForSync(ctx, r.apiReader, syncCR, itemListPageSize,
+		client.MatchingFields{"spec.syncUID": string(syncCR.UID)})
+	if err != nil {
+		return nil, err
+	}
+	if syncCR.DeletionTimestamp.IsZero() {
+		items = nonDeletingItems(items)
+	}
+	return items, nil
+}
+
+// Use limit zero with the manager cache. Only a live reader supports pagination.
+func listSelectedItemsForSync(
+	ctx context.Context, reader client.Reader, syncCR *policysyncv1alpha1.CnsVolumePolicySync,
+	limit client.Limit, selector client.ListOption,
+) ([]policysyncv1alpha1.CnsVolumePolicySyncItem, error) {
 	var items []policysyncv1alpha1.CnsVolumePolicySyncItem
 	var token client.Continue
 	for {
@@ -95,9 +117,13 @@ func listNonDeletingItemsForSync(
 	if err != nil {
 		return nil, err
 	}
+	return nonDeletingItems(items), nil
+}
+
+func nonDeletingItems(items []policysyncv1alpha1.CnsVolumePolicySyncItem) []policysyncv1alpha1.CnsVolumePolicySyncItem {
 	return slices.DeleteFunc(items, func(item policysyncv1alpha1.CnsVolumePolicySyncItem) bool {
 		return !item.DeletionTimestamp.IsZero()
-	}), nil
+	})
 }
 
 // Orphan propagation can strip the owner before the sweep finalizer runs.

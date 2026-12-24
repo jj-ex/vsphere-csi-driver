@@ -32,7 +32,6 @@ import (
 	storagev1 "k8s.io/api/storage/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	apitypes "k8s.io/apimachinery/pkg/types"
 	restclient "k8s.io/client-go/rest"
@@ -451,12 +450,6 @@ func (r *Reconciler) recordPatchIntent(ctx context.Context, syncCR *policysyncv1
 	return r.recordNativePatch(ctx, item, patch, "")
 }
 
-func sweepAllowsModification(sweep *policysyncv1alpha1.CnsVolumePolicySync) bool {
-	return sweep.DeletionTimestamp.IsZero() && !sweep.Spec.DryRun &&
-		sweep.Status.Phase == policysyncv1alpha1.SyncPhaseModifying &&
-		meta.IsStatusConditionTrue(sweep.Status.Conditions, policysyncv1alpha1.ConditionScanComplete)
-}
-
 func (r *Reconciler) checkSweepActive(ctx context.Context, syncCR *policysyncv1alpha1.CnsVolumePolicySync) error {
 	live := &policysyncv1alpha1.CnsVolumePolicySync{}
 	err := r.apiReader.Get(ctx, client.ObjectKeyFromObject(syncCR), live)
@@ -466,7 +459,7 @@ func (r *Reconciler) checkSweepActive(ctx context.Context, syncCR *policysyncv1a
 	if err != nil {
 		return fmt.Errorf("failed to check whether sweep %q is active: %w", syncCR.Name, err)
 	}
-	if live.UID != syncCR.UID || !sweepAllowsModification(live) {
+	if live.UID != syncCR.UID || !live.AllowsModification() {
 		return errSweepStopped
 	}
 	return nil

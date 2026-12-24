@@ -299,7 +299,7 @@ test-policy-sync-apiserver:
 		{ echo 'Set KUBEBUILDER_ASSETS to a directory containing envtest kube-apiserver and etcd binaries.' >&2; exit 1; }
 	assets="$$(CDPATH= cd "$$KUBEBUILDER_ASSETS" && pwd -P)" && \
 		$(UNIT_TEST_ENV) KUBEBUILDER_ASSETS="$$assets" \
-		go test $(TEST_FLAGS) -count=1 -run '^TestPolicySyncAPIServer$$' \
+		go test $(filter-out -count=%,$(TEST_FLAGS)) -count=1 -run '^TestPolicySyncAPIServer$$' \
 		./pkg/syncer/cnsoperator/controller/cnsvolumepolicysync ./pkg/syncer/admissionhandler
 
 INTEGRATION_TEST_PKGS ?=

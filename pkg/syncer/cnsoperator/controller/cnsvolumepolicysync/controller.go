@@ -342,7 +342,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 	// 1. Handle deletion via finalizer.
 	if !syncCR.DeletionTimestamp.IsZero() {
 		if controllerutil.ContainsFinalizer(syncCR, cnsoperatortypes.CNSVolumePolicySyncFinalizer) {
-			if err := r.retireDeletingSweepItems(ctx, syncCR); err != nil {
+			if _, err := r.retireSweepItems(ctx, syncCR, "sweep was deleted"); err != nil {
 				log.Errorf("Failed to retire items for deleting sweep %q: %v", syncCR.Name, err)
 				return reconcile.Result{}, err
 			}
@@ -424,7 +424,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 			return reconcile.Result{}, err
 		}
 		if len(items) < expected {
-			return r.failSweepForMissingItems(ctx, syncCR, items, expected)
+			return r.failSweepForMissingItems(ctx, syncCR, len(items), expected)
 		}
 		if syncCR.Spec.DryRun {
 			return reconcile.Result{RequeueAfter: cacheLagCompletionRequeue}, nil
@@ -448,7 +448,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 				return reconcile.Result{}, listErr
 			}
 			if len(current) < expected {
-				return r.failSweepForMissingItems(ctx, syncCR, current, expected)
+				return r.failSweepForMissingItems(ctx, syncCR, len(current), expected)
 			}
 			items = current
 			live = true
@@ -475,7 +475,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 			return reconcile.Result{}, err
 		}
 		if len(items) < expected {
-			return r.failSweepForMissingItems(ctx, syncCR, items, expected)
+			return r.failSweepForMissingItems(ctx, syncCR, len(items), expected)
 		}
 		if !allItemsTerminal(items) {
 			return reconcile.Result{RequeueAfter: time.Millisecond}, nil
@@ -681,12 +681,17 @@ func (r *Reconciler) handleScanError(
 func (r *Reconciler) failSweepForMissingItems(
 	ctx context.Context,
 	syncCR *policysyncv1alpha1.CnsVolumePolicySync,
-	items []policysyncv1alpha1.CnsVolumePolicySyncItem,
-	expected int,
+	tracked, expected int,
 ) (reconcile.Result, error) {
-	if err := r.retireItems(ctx, syncCR, items,
-		"sweep stopped because items from the completed scan are missing"); err != nil {
+	// The label count triggered the abort. Only the verified UID inventory can
+	// distinguish lost items from surviving items with a missing or stale label.
+	items, err := r.retireSweepItems(ctx, syncCR, "sweep stopped because items from the completed scan are missing")
+	if err != nil {
 		return reconcile.Result{}, err
+	}
+	if len(items) > expected {
+		return reconcile.Result{}, fmt.Errorf("sweep %q has %d items after retirement, expected at most %d",
+			syncCR.Name, len(items), expected)
 	}
 
 	status := &syncCR.Status
@@ -695,7 +700,8 @@ func (r *Reconciler) failSweepForMissingItems(
 	// Lost items have no reliable outcome or guest identity. Count them only in the overall summary.
 	status.Summary.Unresolved += int32(expected - len(items))
 	return r.failSweep(ctx, syncCR, policysyncv1alpha1.ReasonItemsMissing,
-		fmt.Sprintf("expected %d items from the completed scan, found %d", expected, len(items)))
+		fmt.Sprintf("expected %d items from the completed scan, found %d by label and %d by sweep UID after retirement",
+			expected, tracked, len(items)))
 }
 
 func (r *Reconciler) failSweep(
@@ -824,29 +830,31 @@ func extractPVC(obj interface{}) *corev1.PersistentVolumeClaim {
 	return pvc
 }
 
-func (r *Reconciler) retireDeletingSweepItems(
-	ctx context.Context, syncCR *policysyncv1alpha1.CnsVolumePolicySync,
-) error {
-	items, err := listItemsForSync(ctx, r.apiReader, syncCR, itemListPageSize)
+// retireSweepItems returns the verified inventory for failure accounting.
+// Neither a failed sweep nor a released finalizer may leave active requests.
+func (r *Reconciler) retireSweepItems(
+	ctx context.Context, syncCR *policysyncv1alpha1.CnsVolumePolicySync, message string,
+) ([]policysyncv1alpha1.CnsVolumePolicySyncItem, error) {
+	items, err := r.listItemsForRetirement(ctx, syncCR)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	if err := r.retireItems(ctx, syncCR, items, "sweep was deleted"); err != nil {
+	if err := r.retireItems(ctx, syncCR, items, message); err != nil {
 		// TODO(next PR): define how to recover from a permanently unwritable
 		// item without releasing the finalizer while a guest can still act.
-		return err
+		return nil, err
 	}
-	items, err = listItemsForSync(ctx, r.apiReader, syncCR, itemListPageSize)
+	items, err = r.listItemsForRetirement(ctx, syncCR)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	for i := range items {
 		if !items[i].Status.State.IsFinal(syncCR.Spec.DryRun) {
-			return fmt.Errorf("deleting sweep %q still has nonfinal item %s/%s", syncCR.Name,
+			return nil, fmt.Errorf("sweep %q still has nonfinal item %s/%s", syncCR.Name,
 				items[i].Namespace, items[i].Name)
 		}
 	}
-	return nil
+	return items, nil
 }
 
 // retireItems withdraws authorization while preserving outcomes and dry-run plans.

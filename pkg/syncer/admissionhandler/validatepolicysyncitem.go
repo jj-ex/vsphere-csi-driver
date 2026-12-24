@@ -27,7 +27,6 @@ import (
 
 	admissionv1 "k8s.io/api/admission/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -38,6 +37,7 @@ import (
 	cnsoperatorapis "sigs.k8s.io/vsphere-csi-driver/v3/pkg/apis/cnsoperator"
 	policy "sigs.k8s.io/vsphere-csi-driver/v3/pkg/apis/cnsoperator/cnsvolumepolicysync/v1alpha1"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/csi/service/logger"
+	cnsoperatortypes "sigs.k8s.io/vsphere-csi-driver/v3/pkg/syncer/cnsoperator/types"
 )
 
 const (
@@ -99,9 +99,15 @@ func (h *CSISupervisorWebhook) validatePolicySyncItem(
 		log.Warn("pvCSI attempted to change fields outside status.guest")
 		return admission.Denied("pvCSI may only change status.guest")
 	}
-	if old.DeletionTimestamp != nil || !old.Status.State.HoldsSlot() || old.Status.GuestRequestedTime.IsZero() ||
+	if old.DeletionTimestamp != nil || old.Status.GuestRequestedTime.IsZero() ||
 		old.Status.NativePatch != nil || spec.PVCName == "" || spec.TargetVAC == "" || spec.ToStoragePolicyID == "" {
 		return admission.Denied("item is not an active guest request")
+	}
+	// Check the Supervisor tracking and guest watch selectors. Guest transitions
+	// use status.state independently of the Supervisor's state label.
+	if old.Labels[policy.LabelSyncUID] != spec.SyncUID ||
+		old.Labels[policy.LabelGuestCluster] != spec.GuestCluster {
+		return admission.Denied("policy sync item labels do not match the request")
 	}
 	owner := metav1.GetControllerOf(&old)
 	if spec.SyncName == "" || spec.SyncUID == "" || spec.PVCUID == "" || req.Name != old.Name ||
@@ -129,9 +135,8 @@ func (h *CSISupervisorWebhook) validatePolicySyncItem(
 		log.Errorf("Failed to read parent policy sync %q: %v", spec.SyncName, err)
 		return admission.Errored(http.StatusInternalServerError, errPolicySyncAuthorization)
 	}
-	if sweep.UID != owner.UID || sweep.DeletionTimestamp != nil || sweep.Spec.DryRun ||
-		sweep.Status.Phase != policy.SyncPhaseModifying ||
-		!meta.IsStatusConditionTrue(sweep.Status.Conditions, policy.ConditionScanComplete) {
+	if sweep.UID != owner.UID || !sweep.AllowsModification() ||
+		!slices.Contains(sweep.Finalizers, cnsoperatortypes.CNSVolumePolicySyncFinalizer) {
 		return admission.Denied("policy sync is no longer authorizing guest responses")
 	}
 	return admission.Allowed("")
@@ -161,6 +166,9 @@ func decodePolicySyncItem(raw []byte, item *policy.CnsVolumePolicySyncItem) (map
 }
 
 func validGuestTransition(status policy.CnsVolumePolicySyncItemStatus, next *policy.GuestSyncStatus) bool {
+	if status.State != policy.VolumeSyncStateAwaitingGuest && status.State != policy.VolumeSyncStateInProgress {
+		return false
+	}
 	if next == nil || next.LastTransitionTime.IsZero() {
 		return false
 	}
@@ -192,7 +200,9 @@ func validGuestTransition(status policy.CnsVolumePolicySyncItemStatus, next *pol
 		return status.State == policy.VolumeSyncStateAwaitingGuest &&
 			(next.Phase == policy.GuestSyncPhaseApplied || next.Phase == policy.GuestSyncPhaseFailed)
 	case policy.GuestSyncPhaseApplied:
-		return next.Phase == policy.GuestSyncPhaseFailed
+		// After application only a failure of the requested modification is meaningful.
+		return next.Phase == policy.GuestSyncPhaseFailed &&
+			(next.Reason == policy.ReasonInfeasible || next.Reason == policy.ReasonQuotaExceeded)
 	default:
 		return false
 	}
