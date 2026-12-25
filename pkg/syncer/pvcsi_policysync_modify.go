@@ -148,7 +148,7 @@ func (w *guestPolicySyncWatcher) applyPrepared(ctx context.Context, key guestIte
 		return err
 	}
 	prepared := *item.Status.Guest
-	if err := w.checkTarget(ctx, item, prepared); err != nil {
+	if err := w.checkTarget(ctx, item); err != nil {
 		return err
 	}
 	live, err := w.readItem(ctx, key)
@@ -164,7 +164,7 @@ func (w *guestPolicySyncWatcher) applyPrepared(ctx context.Context, key guestIte
 		if err != nil {
 			return err
 		}
-		if err := w.checkTarget(ctx, item, prepared); err != nil {
+		if err := w.checkTarget(ctx, item); err != nil {
 			return err
 		}
 	}
@@ -226,7 +226,7 @@ func (w *guestPolicySyncWatcher) preflight(ctx context.Context, item *policy.Cns
 	target := selection.vac
 	if g != nil && selection.reason == policy.ReasonAmbiguousVACInGuest {
 		// A new alias and a replacement of the recorded target are different failures.
-		if err := w.checkTarget(ctx, item, *g); err != nil {
+		if err := w.checkTarget(ctx, item); err != nil {
 			return nil, next, err
 		}
 		return nil, next, &guestRejection{selection.reason, "multiple guest VACs map to the Supervisor target"}
@@ -290,14 +290,17 @@ func (w *guestPolicySyncWatcher) checkGuestChange(ctx context.Context, pvc *core
 	return nil
 }
 
-func (w *guestPolicySyncWatcher) checkTarget(ctx context.Context, item *policy.CnsVolumePolicySyncItem,
-	prepared policy.GuestSyncStatus) error {
-	vac, err := w.guest.StorageV1().VolumeAttributesClasses().Get(ctx, prepared.TargetVAC, metav1.GetOptions{})
+func (w *guestPolicySyncWatcher) checkTarget(ctx context.Context, item *policy.CnsVolumePolicySyncItem) error {
+	g := item.Status.Guest
+	vac, err := w.guest.StorageV1().VolumeAttributesClasses().Get(ctx, g.TargetVAC, metav1.GetOptions{})
 	if err != nil && !apierrors.IsNotFound(err) {
 		return guestStep("read target VAC", err)
 	}
-	if apierrors.IsNotFound(err) || string(vac.UID) != prepared.TargetVACUID ||
-		guestTargetMapping(vac) != item.Spec.TargetVAC {
+	// VAC protection can keep an in-use target terminating. After Applied
+	// we only need its identity to attribute a late failure to this request.
+	if apierrors.IsNotFound(err) || string(vac.UID) != g.TargetVACUID ||
+		(g.Phase != policy.GuestSyncPhaseApplied && vac.DeletionTimestamp != nil) ||
+		guestSupervisorVAC(vac) != item.Spec.TargetVAC {
 		return &guestRejection{policy.ReasonStaleRequest,
 			"guest target VAC identity or mapping changed. The PVC may already have been updated"}
 	}
@@ -394,7 +397,8 @@ func guestPolicyDenied(message string) bool {
 }
 
 func guestWebhookDenied(err error) bool {
-	if apierrors.IsInvalid(err) || apierrors.IsForbidden(err) || apierrors.IsRequestEntityTooLargeError(err) {
+	policyStatus := apierrors.IsInvalid(err) || apierrors.IsForbidden(err) || apierrors.IsRequestEntityTooLargeError(err)
+	if policyStatus {
 		var status apierrors.APIStatus
 		if errors.As(err, &status) {
 			if details := status.Status().Details; details != nil {
@@ -409,7 +413,7 @@ func guestWebhookDenied(err error) bool {
 			}
 		}
 	}
-	if !apierrors.IsForbidden(err) && !apierrors.IsInvalid(err) && !apierrors.IsBadRequest(err) {
+	if !policyStatus && !apierrors.IsBadRequest(err) {
 		return false
 	}
 	_, denial, ok := strings.Cut(err.Error(), `admission webhook "`)
@@ -443,7 +447,7 @@ func (w *guestPolicySyncWatcher) observeApplied(ctx context.Context, item *polic
 			log.Debugf("Ignoring modify failure for policy sync item %s: expected a unique matching PV", item.Name)
 			return nil
 		}
-		if err := w.checkTarget(ctx, item, *item.Status.Guest); err != nil {
+		if err := w.checkTarget(ctx, item); err != nil {
 			if errors.As(err, &rejected) {
 				log.Debugf("Ignoring modify failure for policy sync item %s: %v", item.Name, rejected)
 				return nil

@@ -119,9 +119,10 @@ func TestGuestPolicySyncStartupReloadAndShutdown(t *testing.T) {
 	denied := &guestWatchClient{WithWatch: f.cns, forbidden: true}
 	// Simulate an older installation without the item grant.
 	cfg.GC.TanzuKubernetesClusterName = "vks"
-	syncer := &metadataSyncInformer{guestClient: f.guest, supervisorClient: kubefake.NewClientset(),
-		cnsOperatorClient: denied,
-		configInfo:        cnsconfig.NewConfigurationInfo(cfg), k8sInformerManager: shared}
+	syncer := &metadataSyncInformer{guestClient: f.guest,
+		guestSupervisor: &guestSupervisor{gc: cfg.GC, namespace: f.backing.Namespace,
+			core: kubefake.NewClientset(), cns: denied},
+		configInfo: cnsconfig.NewConfigurationInfo(cfg), k8sInformerManager: shared}
 	sharedStop := make(chan struct{})
 	probes := 0
 	done := make(chan struct{})
@@ -137,7 +138,7 @@ func TestGuestPolicySyncStartupReloadAndShutdown(t *testing.T) {
 			default:
 				return true, nil
 			}
-		}, func(context.Context) (string, error) { return f.backing.Namespace, nil }, f.w.patchPVC, time.Millisecond)
+		}, f.w.patchPVC, time.Millisecond)
 	})
 	defer stop()
 	require.Eventually(t, denied.listed.Load, 5*time.Second, 10*time.Millisecond)
@@ -146,7 +147,8 @@ func TestGuestPolicySyncStartupReloadAndShutdown(t *testing.T) {
 		updated := &cnsconfig.Config{}
 		updated.GC.TanzuKubernetesClusterName = f.w.clusterName
 		updated.GC.TanzuKubernetesClusterUID = f.w.clusterUID
-		syncer.replaceGuestSupervisorClients(updated, f.supervisor, c)
+		syncer.replaceGuestSupervisorClients(updated, &guestSupervisor{
+			namespace: f.backing.Namespace, core: f.supervisor, cns: c})
 	}
 	granted := &guestWatchClient{WithWatch: f.cns}
 	reload(granted)
@@ -393,12 +395,18 @@ func TestGuestPolicySyncReloadInputs(t *testing.T) {
 		return s.configureGuestSupervisor(t.Context(), cfg, build, readNS)
 	}
 	require.NoError(t, reload(cfg))
-	for _, change := range []string{"token", "unreadable CA", "port", "namespace", "trust", "UID", "name", "endpoint"} {
+	for _, change := range []string{"token", "unreadable CA", "empty namespace", "port", "namespace", "trust",
+		"UID", "name", "endpoint"} {
 		t.Run(change, func(t *testing.T) {
 			before := s.configInfo.GetCfg()
 			next := *before
-			core, api := s.supervisorClient, s.cnsOperatorClient
-			_, runCtx, stop, err := newGuestPolicySyncWatcher(t.Context(), s, readNS)
+			prev := s.guestSupervisor
+			prev.supervisorSnapClient = newFakeSnapshotClientset()
+			opCtx, op, finish, err := s.beginGuestSync(t.Context())
+			require.NoError(t, err)
+			defer finish()
+			require.Same(t, prev, op)
+			_, runCtx, stop, err := newGuestPolicySyncWatcher(t.Context(), s)
 			require.NoError(t, err)
 			defer stop()
 			switch change {
@@ -410,6 +418,10 @@ func TestGuestPolicySyncReloadInputs(t *testing.T) {
 				defer func() { ca = old }()
 			case "port":
 				next.GC.Port = "6443"
+			case "empty namespace":
+				old := namespace
+				namespace = "  "
+				defer func() { namespace = old }()
 			case "namespace":
 				namespace = "other"
 			case "trust":
@@ -422,25 +434,33 @@ func TestGuestPolicySyncReloadInputs(t *testing.T) {
 				next.GC.Endpoint = "replaced.test"
 			}
 			err = reload(&next)
-			if change == "unreadable CA" {
+			failed := change == "unreadable CA" || change == "empty namespace"
+			if failed {
 				require.Error(t, err)
 				require.Same(t, before, s.configInfo.GetCfg())
 			} else {
 				require.NoError(t, err)
 				require.Same(t, &next, s.configInfo.GetCfg())
 			}
-			if change == "token" || change == "unreadable CA" {
+			if change == "token" || failed {
 				require.NoError(t, runCtx.Err())
-				require.Same(t, core, s.supervisorClient)
-				require.Same(t, api, s.cnsOperatorClient)
+				require.NoError(t, opCtx.Err())
+				require.Same(t, prev, s.guestSupervisor)
 			} else {
 				require.ErrorIs(t, runCtx.Err(), context.Canceled)
-				require.NotSame(t, core, s.supervisorClient)
-				require.NotSame(t, api, s.cnsOperatorClient)
+				require.ErrorIs(t, opCtx.Err(), context.Canceled)
+				require.NotSame(t, prev.core, s.guestSupervisor.core)
+				require.NotSame(t, prev.cns, s.guestSupervisor.cns)
+				require.Equal(t, before.GC, op.gc)
+				require.Equal(t, next.GC, s.guestSupervisor.gc)
+				require.Equal(t, namespace, s.guestSupervisor.namespace)
+				require.NotSame(t, prev.restConfig, s.guestSupervisor.restConfig)
+				require.Nil(t, s.guestSupervisor.supervisorSnapClient)
 				require.Equal(t, net.JoinHostPort(next.GC.Endpoint, next.GC.Port),
-					s.supervisorClient.CoreV1().RESTClient().Get().URL().Host)
+					s.guestSupervisor.core.CoreV1().RESTClient().Get().URL().Host)
 			}
 		})
+		require.Empty(t, s.guestOperations)
 	}
 }
 

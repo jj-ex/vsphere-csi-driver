@@ -427,6 +427,7 @@ func TestGuestPolicySyncLateFailure(t *testing.T) {
 		age             time.Duration
 	}{
 		{"quota", quota, policy.ReasonQuotaExceeded, 0},
+		{"terminating target", quota, policy.ReasonQuotaExceeded, 0},
 		{"guest ahead", quota, policy.ReasonQuotaExceeded, time.Second},
 		{"within skew", quota, policy.ReasonQuotaExceeded, -guestQuotaClockSkew},
 		{"outside skew", quota, policy.ReasonInfeasible, -guestQuotaClockSkew - time.Second},
@@ -442,6 +443,15 @@ func TestGuestPolicySyncLateFailure(t *testing.T) {
 			item := f.live(t)
 			item.Status.State = policy.VolumeSyncStateInProgress
 			require.NoError(t, f.cns.Update(t.Context(), item))
+			if tc.name == "terminating target" {
+				vacs := f.guest.StorageV1().VolumeAttributesClasses()
+				vac, err := vacs.Get(t.Context(), policySyncTestGuestVAC, metav1.GetOptions{})
+				require.NoError(t, err)
+				vac.Finalizers = []string{"kubernetes.io/vac-protection"}
+				vac.DeletionTimestamp = ptr.To(metav1.Now())
+				_, err = vacs.Update(t.Context(), vac, metav1.UpdateOptions{})
+				require.NoError(t, err)
+			}
 			pvc := f.guestPVC(t)
 			pvc.Status.ModifyVolumeStatus = &corev1.ModifyVolumeStatus{
 				TargetVolumeAttributesClassName: "other", Status: corev1.PersistentVolumeClaimModifyVolumeInfeasible}
@@ -1017,7 +1027,8 @@ func TestGuestPolicySyncPostPatchChecks(t *testing.T) {
 }
 
 func TestGuestPolicySyncAppliedIdentity(t *testing.T) {
-	for _, name := range []string{"binding", "PV alias", "target UID", "target deleted", "guest target"} {
+	for _, name := range []string{"binding", "PV alias", "target UID", "target mapping", "target deleted",
+		"guest target"} {
 		t.Run(name, func(t *testing.T) {
 			f := newGuestPolicySyncFixture(t)
 			ctx := t.Context()
@@ -1034,6 +1045,10 @@ func TestGuestPolicySyncAppliedIdentity(t *testing.T) {
 				alias.Name = "late"
 				alias.UID = "alias"
 				_, err := f.guest.CoreV1().PersistentVolumes().Create(ctx, alias, metav1.CreateOptions{})
+				require.NoError(t, err)
+			case "target mapping":
+				vac := testPolicySyncVAC(policySyncTestGuestVAC, "different")
+				_, err := f.guest.StorageV1().VolumeAttributesClasses().Update(ctx, vac, metav1.UpdateOptions{})
 				require.NoError(t, err)
 			case "target UID":
 				vac := testPolicySyncVAC(policySyncTestGuestVAC, "new")
@@ -1112,6 +1127,22 @@ func TestGuestPolicySyncPolicyDenials(t *testing.T) {
 		status.Message = "persistentvolumeclaims is forbidden: " + tc.cause
 		require.Equal(t, tc.denied, guestWebhookDenied(&apierrors.StatusError{ErrStatus: status}), tc.cause)
 	}
+}
+
+func TestGuestPolicySyncWebhookTooLarge(t *testing.T) {
+	f := newGuestPolicySyncFixture(t)
+	message := "request entity too large"
+	f.guest.PrependReactor("patch", "persistentvolumeclaims", func(clienttesting.Action) (bool, runtime.Object, error) {
+		return true, nil, apierrors.NewRequestEntityTooLargeError(message)
+	})
+	require.True(t, apierrors.IsRequestEntityTooLargeError(f.w.reconcile(t.Context(), f.key)))
+	require.Equal(t, policy.GuestSyncPhasePrepared, f.live(t).Status.Guest.Phase)
+
+	message = `admission webhook "guest" denied the request: policy limit`
+	require.NoError(t, f.w.reconcile(t.Context(), f.key))
+	g := f.live(t).Status.Guest
+	require.Equal(t, policy.GuestSyncPhaseFailed, g.Phase)
+	require.Equal(t, policy.ReasonGuestWebhookDenied, string(g.Reason))
 }
 
 func TestGuestPolicySyncAlreadyTargeted(t *testing.T) {

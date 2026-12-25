@@ -140,10 +140,9 @@ type metadataSyncInformer struct {
 	podLister         corelisters.PodLister
 	coCommonInterface commonco.COCommonInterface
 
-	// Cancel the current guest watcher under runtimeconfig.LockReload when replacing clients.
-	guestPolicySyncCancel    context.CancelFunc
-	guestPolicySyncNamespace string
-	guestConnection          guestSupervisorConnection
+	// Guest clients and operations are protected by runtimeconfig.LockReload.
+	guestSupervisor *guestSupervisor
+	guestOperations map[context.Context]context.CancelFunc
 	// fileVolumeClient is a controller-runtime client for reading FileVolume CRs
 	// (fvs.vcf.broadcom.com/v1alpha1). Initialized only when IsVsanFileVolumeServiceEnabled
 	// is true; nil otherwise.
@@ -165,14 +164,21 @@ type metadataSyncInformer struct {
 	topologyVCMapLock sync.RWMutex
 	clusterFlavor     cnstypes.CnsClusterFlavor
 	host              commontypes.FQDN
-	// Snapshot clients cached after first initialization so the event-handler path
-	// (pvcsiSnapshotDeleted) and full sync do not construct fresh HTTP clients per call.
-	// Access them via getCachedSnapshotClients, which lazily creates and caches them under
-	// snapClientMu (the event path can run concurrently with full sync).
+}
+
+// guestSupervisor pins the identity and clients for one configuration.
+// A reload replaces the whole instance, including its lazy snapshot cache.
+type guestSupervisor struct {
+	gc         config.GCConfig
+	namespace  string
+	connection guestSupervisorConnection
+	core       clientset.Interface
+	cns        client.Client
+	restConfig *restclient.Config
+
 	snapClientMu                sync.Mutex
 	guestSnapClient             snapshotterClientSet.Interface
 	supervisorSnapClient        snapshotterClientSet.Interface
-	supervisorSnapRestConf      *restclient.Config
 	supervisorSnapRuntimeClient client.Client
 }
 
